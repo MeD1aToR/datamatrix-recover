@@ -69,6 +69,99 @@ export interface Binary {
   threshold: number;
 }
 
+/**
+ * Локальная бинаризация: порог по среднему и разбросу в окне.
+ *
+ * Общий порог на весь кадр не годится: в кадре бывает и светлая этикетка,
+ * и тёмная тень под ней, и порог уезжает — на фото с тёмным углом весь кадр
+ * становится «тёмным» (порог упирается в 255), и символ в нём не виден совсем.
+ *
+ * Локальный порог (среднее минус доля разброса) работает на любом снимке:
+ * у каждого места кадра свои бумага и свои чернила.
+ *
+ * Окно — по размеру модуля (несколько модулей): слишком широкое окно съедает
+ * разницу между бумагой и чернилами, слишком узкое — шумит.
+ */
+export function binarizeAdaptive(frame: Frame, windowPx = 25, k = 0.3): Binary {
+  const { width, height, data } = frame;
+  const win = Math.max(3, Math.min(windowPx, Math.min(width, height)));
+  const half = win >> 1;
+
+  const plane = new Float32Array(width * height);
+  for (let i = 0; i < plane.length; i += 1) plane[i] = luma(data, i * 4);
+
+  // Сколько пикселей входит в окно по горизонтали (не зависит от строки).
+  const cols = new Int32Array(width);
+  for (let x = 0; x < width; x += 1) {
+    cols[x] = Math.min(width - 1, x + half) - Math.max(0, x - half) + 1;
+  }
+
+  const rowSum = new Float32Array(width);
+  const rowSq = new Float32Array(width);
+  // Кольцевой буфер сумм по строкам: в нём лежат последние win строк.
+  const ringSum = new Float32Array(win * width);
+  const ringSq = new Float32Array(win * width);
+  const colSum = new Float32Array(width);
+  const colSq = new Float32Array(width);
+  const dark = new Uint8Array(width * height);
+  let thresholdSum = 0;
+  let thresholdCount = 0;
+
+  for (let y = 0; y < height; y += 1) {
+    const base = y * width;
+    let sum = 0;
+    let sumSq = 0;
+    const first = Math.min(half, width - 1);
+    for (let x = 0; x <= first; x += 1) {
+      const value = plane[base + x];
+      sum += value;
+      sumSq += value * value;
+    }
+    for (let x = 0; x < width; x += 1) {
+      rowSum[x] = sum;
+      rowSq[x] = sumSq;
+      const add = x + half + 1;
+      if (add < width) {
+        const value = plane[base + add];
+        sum += value;
+        sumSq += value * value;
+      }
+      const drop = x - half;
+      if (drop >= 0) {
+        const value = plane[base + drop];
+        sum -= value;
+        sumSq -= value * value;
+      }
+    }
+
+    // Переносим строку в кольцевой буфер и пересчитываем вертикальные суммы.
+    const slot = (y % win) * width;
+    for (let x = 0; x < width; x += 1) {
+      colSum[x] += rowSum[x] - ringSum[slot + x];
+      colSq[x] += rowSq[x] - ringSq[slot + x];
+      ringSum[slot + x] = rowSum[x];
+      ringSq[slot + x] = rowSq[x];
+    }
+
+    // Строка out готова, когда прочитаны строки out-half..out+half.
+    const out = y - half;
+    if (out < 0) continue;
+    const rows = y + 1 - Math.max(0, y - 2 * half);
+    for (let x = 0; x < width; x += 1) {
+      const count = rows * cols[x];
+      const mean = colSum[x] / count;
+      const variance = Math.max(0, colSq[x] / count - mean * mean);
+      const threshold = mean - k * Math.sqrt(variance);
+      const value = plane[out * width + x];
+      dark[out * width + x] = value < threshold ? 1 : 0;
+      thresholdSum += threshold;
+      thresholdCount += 1;
+    }
+  }
+
+  return { dark, width, height, threshold: thresholdCount ? thresholdSum / thresholdCount : 128 };
+}
+
 /** Бинаризация кадра по порогу Оцу. */
 export function binarize(frame: Frame): Binary {
   const { width, height } = frame;
