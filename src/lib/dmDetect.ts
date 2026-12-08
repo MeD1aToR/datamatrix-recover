@@ -1,0 +1,464 @@
+/**
+ * Поиск символа Data Matrix в кадре.
+ *
+ * zxing-cpp находит символ только по целому finder-шаблону (сплошной
+ * «L»-угол). На фото этикетки угол закрыт грязью — сканер не находит
+ * код вообще, и восстановление не запускается.
+ *
+ * Свой детектор:
+ * 1. находит угол finder-шаблона как пересечение отрезков;
+ * 2. идёт вдоль сплошных краёв и находит их направление и длину
+ *    (на фото символ повёрнут и снят с перспективы);
+ * 3. подбирает размер символа по известной структуре;
+ * 4. подгоняет углы под структуру — так снимается перспектива.
+ */
+
+import { bySize, symbolWidth, type SymbolInfo } from './dm';
+import { scoreCells, structureCells } from './dmScore';
+import { binarize, luma, project, type Frame, type Point, type SymbolCorners } from './pixels';
+
+/** Квадратные размеры символов Data Matrix ECC200. */
+const SIZES = [10, 12, 14, 16, 18, 20, 22, 24, 26, 32, 36, 40, 44, 48, 52];
+
+/** Минимальная длина отрезка, чтобы он считался краем символа (пиксели). */
+const MIN_EDGE = 12;
+
+/** Оценка ниже которой сетка не считается символом. */
+const MIN_SCORE = 0.5;
+
+/** Насколько ищем направление края от оси (± градусы). */
+const ANGLE_STEPS = 91;
+const ANGLE_MAX = 45;
+
+/** Сколько светлых пикселей подряд пропускаем на краю (грязь, размыв). */
+const MAX_GAP = 3;
+
+/** Насколько ищем углы при подгонке под перспективу (пиксели). */
+const FIT_RANGE = 40;
+const FIT_STEP = 4;
+
+export interface DetectedSymbol {
+  /** Углы символа в его собственной системе координат. */
+  corners: SymbolCorners;
+  /** Размер символа в модулях. */
+  size: number;
+  /** Размер модуля в пикселях. */
+  modulePx: number;
+  /** Доля совпадения со структурой символа (0..1). */
+  score: number;
+}
+
+/** Сетка-кандидат: углы символа и оценка. */
+export interface Grid {
+  corners: SymbolCorners;
+  size: number;
+  score: number;
+}
+
+/** Отрезки тёмных пикселей в четырёх направлениях. */
+interface Runs {
+  right: Uint16Array;
+  left: Uint16Array;
+  down: Uint16Array;
+  up: Uint16Array;
+}
+
+function computeRuns(dark: Uint8Array, w: number, h: number): Runs {
+  const right = new Uint16Array(w * h);
+  const left = new Uint16Array(w * h);
+  const down = new Uint16Array(w * h);
+  const up = new Uint16Array(w * h);
+  for (let y = 0; y < h; y += 1) {
+    let run = 0;
+    for (let x = w - 1; x >= 0; x -= 1) {
+      run = dark[y * w + x] ? run + 1 : 0;
+      right[y * w + x] = run;
+    }
+    run = 0;
+    for (let x = 0; x < w; x += 1) {
+      run = dark[y * w + x] ? run + 1 : 0;
+      left[y * w + x] = run;
+    }
+  }
+  for (let x = 0; x < w; x += 1) {
+    let run = 0;
+    for (let y = h - 1; y >= 0; y -= 1) {
+      run = dark[y * w + x] ? run + 1 : 0;
+      down[y * w + x] = run;
+    }
+    run = 0;
+    for (let y = 0; y < h; y += 1) {
+      run = dark[y * w + x] ? run + 1 : 0;
+      up[y * w + x] = run;
+    }
+  }
+  return { right, left, down, up };
+}
+
+/**
+ * Угол finder-шаблона: начало горизонтального и вертикального отрезков.
+ * kind — куда идут края: 0 — вправо и вниз, 1 — влево и вниз,
+ * 2 — вправо и вверх, 3 — влево и вверх.
+ */
+interface Corner {
+  x: number;
+  y: number;
+  kind: number;
+}
+
+function findCorners(runs: Runs, dark: Uint8Array, w: number, h: number): Corner[] {
+  const out: Corner[] = [];
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const i = y * w + x;
+      if (!dark[i]) continue;
+      const r = runs.right[i];
+      const l = runs.left[i];
+      const d = runs.down[i];
+      const u = runs.up[i];
+      // Угол — начало обоих отрезков (или их конец — по ориентации).
+      // Из-за наклона символа начало может отличаться на пару пикселей.
+      if (l <= 3 && u <= 3 && r >= MIN_EDGE && d >= MIN_EDGE) {
+        out.push({ x: x - l + 1, y: y - u + 1, kind: 0 });
+      }
+      if (r <= 3 && u <= 3 && l >= MIN_EDGE && d >= MIN_EDGE) {
+        out.push({ x: x + r - 1, y: y - u + 1, kind: 1 });
+      }
+      if (l <= 3 && d <= 3 && r >= MIN_EDGE && u >= MIN_EDGE) {
+        out.push({ x: x - l + 1, y: y + d - 1, kind: 2 });
+      }
+      if (r <= 3 && d <= 3 && l >= MIN_EDGE && u >= MIN_EDGE) {
+        out.push({ x: x + r - 1, y: y + d - 1, kind: 3 });
+      }
+    }
+  }
+  return out;
+}
+
+/** Край символа: направление и длина. */
+interface Edge {
+  /** Единичный вектор направления. */
+  dir: Point;
+  /** Длина края в пикселях. */
+  len: number;
+}
+
+/**
+ * Идём от угла вдоль сплошного края: перебираем направления около оси
+ * и берём самое длинное. Так край находится даже при наклоне символа.
+ */
+function walkEdge(
+  dark: Uint8Array,
+  w: number,
+  h: number,
+  x0: number,
+  y0: number,
+  axisX: number,
+  axisY: number,
+): Edge | null {
+  let best: Edge | null = null;
+  for (let step = -ANGLE_STEPS; step <= ANGLE_STEPS; step += 1) {
+    const deg = (step * ANGLE_MAX) / ANGLE_STEPS;
+    const rad = (deg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    const dx = axisX * cos - axisY * sin;
+    const dy = axisX * sin + axisY * cos;
+    let x = x0;
+    let y = y0;
+    let gap = 0;
+    let length = 0;
+    for (let step2 = 1; step2 <= 400; step2 += 1) {
+      x += dx;
+      y += dy;
+      const px = Math.round(x);
+      const py = Math.round(y);
+      if (px < 0 || py < 0 || px >= w || py >= h) break;
+      if (dark[py * w + px]) {
+        gap = 0;
+        length = step2;
+      } else {
+        gap += 1;
+        if (gap > MAX_GAP) break;
+      }
+    }
+    if (length >= MIN_EDGE && (!best || length > best.len)) {
+      best = { dir: { x: dx, y: dy }, len: length };
+    }
+  }
+  return best;
+}
+
+/**
+ * Углы символа по углу finder-шаблона и направлениям краёв.
+ * kind 0 — сплошные края идут вправо и вниз (угол кадра в левом-верхнем).
+ */
+function cornersFrom(
+  corner: Corner,
+  horizontal: Edge,
+  vertical: Edge,
+  lengthH: number,
+  lengthV: number,
+): SymbolCorners {
+  const bottomLeft = { x: corner.x, y: corner.y };
+  let up: Point;
+  let right: Point;
+  switch (corner.kind) {
+    case 0:
+      up = horizontal.dir;
+      right = vertical.dir;
+      break;
+    case 1:
+      up = vertical.dir;
+      right = horizontal.dir;
+      break;
+    case 2:
+      up = vertical.dir;
+      right = horizontal.dir;
+      break;
+    default:
+      up = horizontal.dir;
+      right = vertical.dir;
+      break;
+  }
+  const topLeft = {
+    x: bottomLeft.x + up.x * lengthH,
+    y: bottomLeft.y + up.y * lengthH,
+  };
+  const bottomRight = {
+    x: bottomLeft.x + right.x * lengthV,
+    y: bottomLeft.y + right.y * lengthV,
+  };
+  return {
+    topLeft,
+    bottomLeft,
+    bottomRight,
+    topRight: {
+      x: topLeft.x + (bottomRight.x - bottomLeft.x),
+      y: topLeft.y + (bottomRight.y - bottomLeft.y),
+    },
+  };
+}
+
+/** Яркость кадра: считаем один раз на весь поиск. */
+function lumaPlane(frame: Frame): Float32Array {
+  const out = new Float32Array(frame.width * frame.height);
+  for (let i = 0; i < out.length; i += 1) out[i] = luma(frame.data, i * 4);
+  return out;
+}
+
+/** Оценка углов по структуре символа (0..1). */
+function scoreOf(
+  plane: Float32Array,
+  frame: Frame,
+  corners: SymbolCorners,
+  si: SymbolInfo,
+  modulePx: number,
+): number {
+  const n = symbolWidth(si);
+  const cells = structureCells(si);
+  const win = Math.max(1, Math.round(modulePx * 0.22));
+  const project_ = project(corners);
+  const values = new Array<number>(cells.length);
+  for (let i = 0; i < cells.length; i += 1) {
+    const cell = cells[i];
+    const [x, y] = project_((cell.col + 0.5) / n, (cell.row + 0.5) / n);
+    const px = Math.round(x);
+    const py = Math.round(y);
+    let sum = 0;
+    let count = 0;
+    for (let dy = -win; dy <= win; dy += 1) {
+      for (let dx = -win; dx <= win; dx += 1) {
+        const sx = px + dx;
+        const sy = py + dy;
+        if (sx < 0 || sy < 0 || sx >= frame.width || sy >= frame.height) continue;
+        sum += plane[sy * frame.width + sx];
+        count += 1;
+      }
+    }
+    values[i] = count ? sum / count : 255;
+  }
+  return scoreCells(values, cells);
+}
+
+/** Средняя длина стороны символа в пикселях. */
+function sideLength(corners: SymbolCorners): number {
+  const d = (a: Point, b: Point): number => Math.hypot(a.x - b.x, a.y - b.y);
+  return (
+    (d(corners.topLeft, corners.topRight) +
+      d(corners.topLeft, corners.bottomLeft) +
+      d(corners.topRight, corners.bottomRight) +
+      d(corners.bottomLeft, corners.bottomRight)) /
+    4
+  );
+}
+
+/** Убирает углы, найденные рядом друг с другом. */
+function dedupeCorners(corners: Corner[]): Corner[] {
+  const out: Corner[] = [];
+  for (const corner of corners) {
+    const near = out.find(
+      (other) =>
+        Math.abs(other.x - corner.x) <= 4 &&
+        Math.abs(other.y - corner.y) <= 4 &&
+        other.kind === corner.kind,
+    );
+    if (near) continue;
+    out.push(corner);
+  }
+  return out;
+}
+
+/**
+ * Ищет символ Data Matrix в кадре.
+ * null — символ не найден.
+ */
+export function detectSymbol(frame: Frame): DetectedSymbol | null {
+  const candidates = detectCandidates(frame, 24);
+  let best: Grid | null = null;
+  // Подгонка углов (перспектива) — только для лучших кандидатов.
+  for (const candidate of candidates) {
+    const fitted = fitCorners(frame, candidate.grid);
+    if (!best || fitted.score > best.score) best = fitted;
+  }
+  if (!best || best.score < MIN_SCORE) return null;
+  return {
+    corners: best.corners,
+    size: best.size,
+    modulePx: sideLength(best.corners) / best.size,
+    score: best.score,
+  };
+}
+
+/** Кандидат: сетка и её оценка. */
+export interface SymbolCandidate {
+  grid: Grid;
+  score: number;
+}
+
+/**
+ * Кандидаты сетки, отсортированные по оценке структуры.
+ * Нужен для отладки: видно, что именно нашлось на фото.
+ */
+export function detectCandidates(frame: Frame, limit = 5): SymbolCandidate[] {
+  const { dark, width, height } = binarize(frame);
+  const runs = computeRuns(dark, width, height);
+  const plane = lumaPlane(frame);
+  const found: SymbolCandidate[] = [];
+
+  for (const corner of dedupeCorners(findCorners(runs, dark, width, height))) {
+    const horizontal = walkEdge(
+      dark,
+      width,
+      height,
+      corner.x,
+      corner.y,
+      corner.kind === 1 || corner.kind === 3 ? -1 : 1,
+      0,
+    );
+    const vertical = walkEdge(
+      dark,
+      width,
+      height,
+      corner.x,
+      corner.y,
+      0,
+      corner.kind === 2 || corner.kind === 3 ? -1 : 1,
+    );
+    if (!horizontal || !vertical) continue;
+    // Один край может быть закрыт грязью — тогда длину берём у другого.
+    const lengthH = horizontal.len;
+    const lengthV = vertical.len < horizontal.len * 0.6 ? horizontal.len : vertical.len;
+
+    for (const size of SIZES) {
+      const si = bySize(size);
+      const module = Math.max(lengthH, lengthV) / size;
+      if (module < 1.5 || module > 10) continue;
+      const corners = cornersFrom(corner, horizontal, vertical, lengthH, lengthV);
+      const score = scoreOf(plane, frame, corners, si, module);
+      found.push({ grid: { corners, size, score }, score });
+    }
+  }
+
+  found.sort((a, b) => b.score - a.score);
+  return found.slice(0, limit);
+}
+
+/**
+ * Подгонка углов под структуру символа: снимает перспективу
+ * и небольшие неточности положения.
+ */
+export function fitCorners(frame: Frame, grid: Grid): Grid {
+  const si = bySize(grid.size);
+  const plane = lumaPlane(frame);
+  const module = sideLength(grid.corners) / grid.size;
+  let corners = grid.corners;
+  let score = grid.score;
+
+  // 1. Ищем нижний правый угол: верхний левый и нижний левый уже найдены.
+  const bl = corners.bottomLeft;
+  const tl = corners.topLeft;
+  let best = corners;
+  for (const candidate of around(corners.bottomRight, FIT_RANGE, FIT_STEP)) {
+    const trial: SymbolCorners = {
+      topLeft: tl,
+      bottomLeft: bl,
+      bottomRight: candidate,
+      topRight: {
+        x: tl.x + (candidate.x - bl.x),
+        y: tl.y + (candidate.y - bl.y),
+      },
+    };
+    const trialScore = scoreOf(plane, frame, trial, si, module);
+    if (trialScore > score) {
+      score = trialScore;
+      best = trial;
+    }
+  }
+  corners = best;
+
+  // 2. Ищем верхний правый угол.
+  best = corners;
+  for (const candidate of around(corners.topRight, FIT_RANGE, FIT_STEP)) {
+    const trial: SymbolCorners = { ...corners, topRight: candidate };
+    const trialScore = scoreOf(plane, frame, trial, si, module);
+    if (trialScore > score) {
+      score = trialScore;
+      best = trial;
+    }
+  }
+  corners = best;
+
+  // 3. Локальное уточнение всех четырёх углов.
+  for (let pass = 0; pass < 2; pass += 1) {
+    for (const key of ['topLeft', 'topRight', 'bottomLeft', 'bottomRight'] as const) {
+      for (const dx of [-2, -1, 0, 1, 2]) {
+        for (const dy of [-2, -1, 0, 1, 2]) {
+          const current = corners[key];
+          const trial: SymbolCorners = {
+            ...corners,
+            [key]: { x: current.x + dx, y: current.y + dy },
+          };
+          const trialScore = scoreOf(plane, frame, trial, si, module);
+          if (trialScore > score) {
+            score = trialScore;
+            corners = trial;
+          }
+        }
+      }
+    }
+  }
+
+  return { corners, size: grid.size, score };
+}
+
+/** Точки вокруг заданной: сетка с шагом. */
+function around(center: Point, range: number, step: number): Point[] {
+  const out: Point[] = [];
+  for (let dx = -range; dx <= range; dx += step) {
+    for (let dy = -range; dy <= range; dy += step) {
+      out.push({ x: center.x + dx, y: center.y + dy });
+    }
+  }
+  return out;
+}

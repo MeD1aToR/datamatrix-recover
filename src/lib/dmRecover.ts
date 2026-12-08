@@ -17,33 +17,17 @@ import {
   PAD,
   padCodewords,
   symbolPosition,
-  symbolStructure,
   symbolWidth,
   visitMatrix,
   type SymbolInfo,
 } from './dm';
 import { decodeHighLevel } from './dmDecode';
+import { scoreStructure } from './dmScore';
 import { encodeHighLevel } from './dmEncode';
+import { otsu, pointAt, sampleAt, type Frame, type Point, type SymbolCorners } from './pixels';
 import { reedSolomonDecode, reedSolomonDecodeWithErasures } from './rs';
 
-export interface Point {
-  x: number;
-  y: number;
-}
-
-export interface SymbolCorners {
-  topLeft: Point;
-  topRight: Point;
-  bottomLeft: Point;
-  bottomRight: Point;
-}
-
-/** Растр кадра: достаточно data/width/height. */
-export interface Frame {
-  data: Uint8ClampedArray;
-  width: number;
-  height: number;
-}
+export type { Frame, Point, SymbolCorners };
 
 /** Что пользователь ввёл вручную, чтобы помочь исправлению ошибок. */
 export interface RecoveryHints {
@@ -85,71 +69,6 @@ const SHIFTS_PER_SIZE = 3;
 
 /** Сколько кандидатов пробуем на декодирование. */
 const MAX_CANDIDATES = 24;
-
-/** Яркость пикселя. */
-function luma(data: Uint8ClampedArray, index: number): number {
-  return 0.299 * data[index] + 0.587 * data[index + 1] + 0.114 * data[index + 2];
-}
-
-/**
- * Порог по гистограмме (Otsu) — середина между средними двух классов.
- * Такой порог работает и на чисто чёрно-белом изображении (середина 0 и 255).
- */
-function otsu(values: Float64Array): number {
-  const hist = new Uint32Array(256);
-  for (const v of values) hist[Math.max(0, Math.min(255, Math.round(v)))] += 1;
-  const total = values.length;
-  if (!total) return 128;
-  let sum = 0;
-  for (let t = 0; t < 256; t += 1) sum += t * hist[t];
-  let sumB = 0;
-  let wB = 0;
-  let bestVar = -1;
-  let bestMid = 128;
-  for (let t = 0; t < 256; t += 1) {
-    wB += hist[t];
-    if (wB === 0) continue;
-    const wF = total - wB;
-    if (wF === 0) break;
-    sumB += t * hist[t];
-    const mB = sumB / wB;
-    const mF = (sum - sumB) / wF;
-    const between = (wB * wF * (mB - mF) ** 2) / (total * total);
-    if (between > bestVar) {
-      bestVar = between;
-      bestMid = (mB + mF) / 2;
-    }
-  }
-  return bestMid;
-}
-
-/** Точка внутри четырёхугольника по параметрам u (вправо) и v (вниз). */
-function pointAt(corners: SymbolCorners, u: number, v: number): [number, number] {
-  const { topLeft: tl, topRight: tr, bottomLeft: bl, bottomRight: br } = corners;
-  const topX = tl.x + (tr.x - tl.x) * u;
-  const topY = tl.y + (tr.y - tl.y) * u;
-  const botX = bl.x + (br.x - bl.x) * u;
-  const botY = bl.y + (br.y - bl.y) * u;
-  return [topX + (botX - topX) * v, topY + (botY - topY) * v];
-}
-
-/** Средняя яркость в окне вокруг точки. */
-function sampleAt(frame: Frame, x: number, y: number, win: number): number {
-  let sum = 0;
-  let count = 0;
-  const cx = Math.round(x);
-  const cy = Math.round(y);
-  for (let dy = -win; dy <= win; dy += 1) {
-    for (let dx = -win; dx <= win; dx += 1) {
-      const px = cx + dx;
-      const py = cy + dy;
-      if (px < 0 || py < 0 || px >= frame.width || py >= frame.height) continue;
-      sum += luma(frame.data, (py * frame.width + px) * 4);
-      count += 1;
-    }
-  }
-  return count ? sum / count : 255;
-}
 
 /** Радиус окна усреднения для сетки n x n. */
 function windowRadius(corners: SymbolCorners, n: number): number {
@@ -193,19 +112,6 @@ function sampleGrid(
   return values;
 }
 
-/** Кэш известной структуры символов по размеру. */
-const structureCache = new Map<number, (number | null)[][]>();
-
-function structureOf(si: SymbolInfo): (number | null)[][] {
-  const key = symbolWidth(si);
-  let value = structureCache.get(key);
-  if (!value) {
-    value = symbolStructure(si);
-    structureCache.set(key, value);
-  }
-  return value;
-}
-
 /**
  * Насколько снятая сетка совпадает с известной структурой символа
  * (finder и timing-паттерны): 0..1.
@@ -218,36 +124,11 @@ function structureScore(
   dv: number,
   win: number,
 ): number {
-  const structure = structureOf(si);
-  const n = structure.length;
-  const darkValues: number[] = [];
-  const lightValues: number[] = [];
-  for (let row = 0; row < n; row += 1) {
-    for (let col = 0; col < n; col += 1) {
-      const expected = structure[row][col];
-      if (expected === null) continue;
-      const value = cellValue(frame, corners, n, row, col, du, dv, win);
-      if (expected === 1) darkValues.push(value);
-      else lightValues.push(value);
-    }
-  }
-  if (!darkValues.length || !lightValues.length) return 0;
-  const darkMean = darkValues.reduce((a, b) => a + b, 0) / darkValues.length;
-  const lightMean = lightValues.reduce((a, b) => a + b, 0) / lightValues.length;
-  if (darkMean >= lightMean) return 0;
-  const threshold = (darkMean + lightMean) / 2;
-  let matched = 0;
-  let total = 0;
-  for (let row = 0; row < n; row += 1) {
-    for (let col = 0; col < n; col += 1) {
-      const expected = structure[row][col];
-      if (expected === null) continue;
-      const value = cellValue(frame, corners, n, row, col, du, dv, win);
-      total += 1;
-      if ((value < threshold ? 1 : 0) === expected) matched += 1;
-    }
-  }
-  return total ? matched / total : 0;
+  const n = symbolWidth(si);
+  return scoreStructure(
+    (row, col) => cellValue(frame, corners, n, row, col, du, dv, win),
+    si,
+  );
 }
 
 /** Слова ASCII-режима для цифр: пары 130+nn, непарный хвост — одиночный символ. */
@@ -835,4 +716,68 @@ export function recoverSymbol(
   if (byErasures) return byErasures;
 
   return null;
+}
+
+/** Диагностика одной сетки: сколько слов нужно стереть, чтобы прошёл RS. */
+export interface GridDiagnostics {
+  size: number;
+  du: number;
+  dv: number;
+  /** Сколько кодовых слов в символе. */
+  codewords: number;
+  /** Сколько слов выглядят повреждёнными. */
+  suspect: number;
+  /** Прошёл ли обычный RS без стираний, и сколько ошибок исправлено. */
+  plainErrors: number | null;
+  /** Минимальное число стёртых слов, при котором RS проходит (null — не проходит). */
+  minErasures: number | null;
+  /** Ошибок исправлено при этом числе стираний. */
+  errors: number | null;
+  /** Текст кода (null — RS прошёл, но данные не разобрались). */
+  text: string | null;
+}
+
+/**
+ * Измеряет, чего не хватает сетке: обычное декодирование, затем перебор
+ * числа стёртых слов (от самых подозрительных) до первого успеха RS.
+ */
+export function diagnoseGrid(
+  frame: Frame,
+  corners: SymbolCorners,
+  size: number,
+  du: number,
+  dv: number,
+): GridDiagnostics {
+  const si = bySize(size);
+  const values = sampleGrid(frame, corners, size, du, dv, windowRadius(corners, size));
+  const matrix = matrixFromValues(values, size);
+  const codewords = codewordsFromBitMatrix(matrix, si);
+  const plain = reedSolomonDecode(codewords, si);
+  const suspects = suspectWords(codewords, si, values, size);
+
+  let minErasures: number | null = null;
+  let errors: number | null = null;
+  let text: string | null = null;
+  const limit = Math.min(suspects.length, si.dataCapacity);
+  for (let k = 0; k <= limit; k += 1) {
+    const fixed = reedSolomonDecodeWithErasures(codewords, si, suspects.slice(0, k));
+    if (!fixed) continue;
+    const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
+    minErasures = k;
+    errors = fixed.errors;
+    text = decoded ? decoded.text : null;
+    break;
+  }
+
+  return {
+    size,
+    du,
+    dv,
+    codewords: codewords.length,
+    suspect: suspects.length,
+    plainErrors: plain ? plain.errors : null,
+    minErasures,
+    errors,
+    text,
+  };
 }

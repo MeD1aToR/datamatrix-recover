@@ -1,0 +1,181 @@
+/**
+ * Пиксельные помощники: яркость, бинаризация, типы кадра.
+ * Общие для dmRecover.ts (восстановление) и dmDetect.ts (поиск символа).
+ */
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
+export interface SymbolCorners {
+  topLeft: Point;
+  topRight: Point;
+  bottomLeft: Point;
+  bottomRight: Point;
+}
+
+/** Растр кадра: достаточно data/width/height. */
+export interface Frame {
+  data: Uint8ClampedArray;
+  width: number;
+  height: number;
+}
+
+/** Яркость пикселя. */
+export function luma(data: Uint8ClampedArray, index: number): number {
+  return 0.299 * data[index] + 0.587 * data[index + 1] + 0.114 * data[index + 2];
+}
+
+/**
+ * Порог по гистограмме (Otsu) — середина между средними двух классов.
+ * Такой порог работает и на чисто чёрно-белом изображении (середина 0 и 255).
+ */
+export function otsu(values: Float64Array): number {
+  const hist = new Uint32Array(256);
+  for (const v of values) hist[Math.max(0, Math.min(255, Math.round(v)))] += 1;
+  const total = values.length;
+  if (!total) return 128;
+  let sum = 0;
+  for (let t = 0; t < 256; t += 1) sum += t * hist[t];
+  let sumB = 0;
+  let wB = 0;
+  let bestVar = -1;
+  let bestMid = 128;
+  for (let t = 0; t < 256; t += 1) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = total - wB;
+    if (wF === 0) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB;
+    const mF = (sum - sumB) / wF;
+    const between = (wB * wF * (mB - mF) ** 2) / (total * total);
+    if (between > bestVar) {
+      bestVar = between;
+      bestMid = (mB + mF) / 2;
+    }
+  }
+  return bestMid;
+}
+
+/** Бинарный образ кадра: 1 — тёмный пиксель. */
+export interface Binary {
+  /** 1 — тёмный пиксель, 0 — светлый. */
+  dark: Uint8Array;
+  width: number;
+  height: number;
+  /** Порог яркости, по которому делили. */
+  threshold: number;
+}
+
+/** Бинаризация кадра по порогу Оцу. */
+export function binarize(frame: Frame): Binary {
+  const { width, height } = frame;
+  const values = new Float64Array(width * height);
+  for (let i = 0; i < values.length; i += 1) values[i] = luma(frame.data, i * 4);
+  const threshold = otsu(values);
+  const dark = new Uint8Array(width * height);
+  for (let i = 0; i < dark.length; i += 1) dark[i] = values[i] < threshold ? 1 : 0;
+  return { dark, width, height, threshold };
+}
+
+/**
+ * Гомография: 4 точки «куда» -> 4 точки «откуда».
+ * Нужна, чтобы символ на фото снять с учётом перспективы.
+ */
+function homography(src: Point[], dst: Point[]): number[] | null {
+  const a: number[][] = [];
+  const b: number[] = [];
+  for (let i = 0; i < 4; i += 1) {
+    const { x, y } = src[i];
+    const { x: u, y: v } = dst[i];
+    a.push([x, y, 1, 0, 0, 0, -u * x, -u * y]);
+    b.push(u);
+    a.push([0, 0, 0, x, y, 1, -v * x, -v * y]);
+    b.push(v);
+  }
+  const n = 8;
+  for (let i = 0; i < n; i += 1) {
+    let pivot = i;
+    for (let r = i + 1; r < n; r += 1) {
+      if (Math.abs(a[r][i]) > Math.abs(a[pivot][i])) pivot = r;
+    }
+    if (Math.abs(a[pivot][i]) < 1e-12) return null;
+    [a[i], a[pivot]] = [a[pivot], a[i]];
+    [b[i], b[pivot]] = [b[pivot], b[i]];
+    const div = a[i][i];
+    for (let c = i; c < n; c += 1) a[i][c] /= div;
+    b[i] /= div;
+    for (let r = 0; r < n; r += 1) {
+      if (r === i) continue;
+      const factor = a[r][i];
+      if (!factor) continue;
+      for (let c = i; c < n; c += 1) a[r][c] -= factor * a[i][c];
+      b[r] -= factor * b[i];
+    }
+  }
+  return [...b, 1];
+}
+
+const projectorCache = new WeakMap<SymbolCorners, (u: number, v: number) => [number, number]>();
+
+/**
+ * Проекция из системы координат символа (0..1) в пиксели кадра.
+ * Считает гомографию — символ на фото снят с перспективой.
+ */
+export function project(corners: SymbolCorners): (u: number, v: number) => [number, number] {
+  const cached = projectorCache.get(corners);
+  if (cached) return cached;
+  const h = homography(
+    [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 1, y: 1 },
+      { x: 0, y: 1 },
+    ],
+    [corners.topLeft, corners.topRight, corners.bottomRight, corners.bottomLeft],
+  );
+  const projector = h
+    ? (u: number, v: number): [number, number] => {
+        const d = h[6] * u + h[7] * v + h[8];
+        if (!d) return [corners.topLeft.x, corners.topLeft.y];
+        return [(h[0] * u + h[1] * v + h[2]) / d, (h[3] * u + h[4] * v + h[5]) / d];
+      }
+    : (u: number, v: number): [number, number] => pointAtFlat(corners, u, v);
+  projectorCache.set(corners, projector);
+  return projector;
+}
+
+/** Билинейная интерполяция по четырём углам — запасной вариант. */
+function pointAtFlat(corners: SymbolCorners, u: number, v: number): [number, number] {
+  const { topLeft: tl, topRight: tr, bottomLeft: bl, bottomRight: br } = corners;
+  const topX = tl.x + (tr.x - tl.x) * u;
+  const topY = tl.y + (tr.y - tl.y) * u;
+  const botX = bl.x + (br.x - bl.x) * u;
+  const botY = bl.y + (br.y - bl.y) * u;
+  return [topX + (botX - topX) * v, topY + (botY - topY) * v];
+}
+
+/** Точка внутри четырёхугольника по параметрам u (вправо) и v (вниз). */
+export function pointAt(corners: SymbolCorners, u: number, v: number): [number, number] {
+  return project(corners)(u, v);
+}
+
+/** Средняя яркость в окне вокруг точки. */
+export function sampleAt(frame: Frame, x: number, y: number, win: number): number {
+  let sum = 0;
+  let count = 0;
+  const cx = Math.round(x);
+  const cy = Math.round(y);
+  for (let dy = -win; dy <= win; dy += 1) {
+    for (let dx = -win; dx <= win; dx += 1) {
+      const px = cx + dx;
+      const py = cy + dy;
+      if (px < 0 || py < 0 || px >= frame.width || py >= frame.height) continue;
+      sum += luma(frame.data, (py * frame.width + px) * 4);
+      count += 1;
+    }
+  }
+  return count ? sum / count : 255;
+}
