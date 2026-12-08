@@ -273,9 +273,15 @@ label.field > span {
 }
 
 .scan-placeholder {
+  /* Оверлей поверх видео: рядом с video он выдавливался за правый край. */
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
   color: #c8d2e0;
   text-align: center;
-  padding: 20px;
   font-size: 0.9rem;
 }
 
