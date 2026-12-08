@@ -4,7 +4,8 @@ import { prepareZXingModule, readBarcodes } from 'zxing-wasm/reader';
 import { describe, expect, it } from 'vitest';
 
 import { buildSymbol, buildSymbolFromStream, bySize, smallestSizeFor } from '../dm';
-import { encodeAscii, gs1ToBytes, parseGs1Notation } from '../gs1';
+import { encodeHighLevel } from '../dmEncode';
+import { encodeAscii, gs1ToBytes, parseGs1Flexible, parseGs1Notation } from '../gs1';
 
 const CONTENT_GS1 =
   '(01)04660153658471(21)000006JLIGQDQ(91)EE11(92)DlquiZFgBK2KzY6h27x9DEcd3lWoPra4bvovNY/tfbk=';
@@ -98,6 +99,42 @@ describe('Генератор → zxing-cpp (сквозная проверка)',
     expect(results.length).toBeGreaterThan(0);
     expect(results[0].symbologyIdentifier).toBe(']d2');
     expect(results[0].text).toBe(EXPECTED_TEXT);
+  });
+
+  it('собранный символ совпадает с эталонной матрицей бит в бит', () => {
+    const elements = parseGs1Notation(CONTENT_GS1);
+    const bytes = gs1ToBytes(elements);
+    // ASCII-режим и разделитель GS — так закодирован исходный код.
+    const { codewords } = encodeHighLevel(bytes, { gs1: true, mode: 'ascii', separator: 'gs' });
+    const matrix = buildSymbol(codewords, bySize(36));
+
+    const stream = Array.from(
+      readFileSync(new URL('./fixtures/restored_stream.bin', import.meta.url)),
+    );
+    const { matrix: reference } = buildSymbolFromStream(stream, bySize(36));
+    expect(matrix).toEqual(reference);
+  });
+
+  it('после скана и генерации получается тот же символ', async () => {
+    const stream = Array.from(
+      readFileSync(new URL('./fixtures/restored_stream.bin', import.meta.url)),
+    );
+    const { matrix } = buildSymbolFromStream(stream, bySize(36));
+
+    // Скан: символ -> текст с разделителями GS.
+    const results = await readBarcodes(matrixToRawImage(matrix) as unknown as ImageData, {
+      formats: ['DataMatrix'],
+      textMode: 'Plain',
+    });
+    expect(results[0].symbologyIdentifier).toBe(']d2');
+
+    // Разбор и сборка содержимого, затем генерация.
+    const elements = parseGs1Flexible(results[0].text).elements.filter((e) => e.ai !== '');
+    const bytes = gs1ToBytes(elements);
+    const { codewords } = encodeHighLevel(bytes, { gs1: true, mode: 'ascii', separator: 'gs' });
+    const rebuilt = buildSymbol(codewords, bySize(36));
+
+    expect(rebuilt).toEqual(matrix);
   });
 
   it('тот же символ с разделителями FNC1 (232) читается так же', async () => {

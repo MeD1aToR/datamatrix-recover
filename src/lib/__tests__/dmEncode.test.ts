@@ -103,12 +103,28 @@ describe('Высокоуровневое кодирование (ISO 16022)', ()
     );
   });
 
-  it('разделители групп кодируются FNC1 (232), а не GS (30)', () => {
+  it('разделители групп кодируются символом GS (30) — как в исходном коде', () => {
     const { encoded } = build(CONTENT_MARK, 'ascii');
-    // FNC1 в первой позиции и FNC1-разделители вместо GS.
+    // FNC1 в первой позиции, разделители — обычным символом GS.
     expect(encoded.codewords[0]).toBe(232);
+    expect(encoded.codewords.filter((c) => c === 30).length).toBe(2);
+    expect(encoded.codewords.filter((c) => c === 232).length).toBe(1);
+  });
+
+  it('с разделителем FNC1 группы разделяются кодовым словом 232', () => {
+    const bytes = gs1ToBytes(parseGs1Notation(CONTENT_MARK));
+    const encoded = encodeHighLevel(bytes, { gs1: true, mode: 'ascii', separator: 'fnc1' });
     expect(encoded.codewords.filter((c) => c === 232).length).toBe(3);
     expect(encoded.codewords.filter((c) => c === 30).length).toBe(0);
+  });
+
+  it('ASCII-режим с разделителями GS повторяет поток исходного кода', () => {
+    const stream = Array.from(
+      readFileSync(new URL('./fixtures/restored_stream.bin', import.meta.url)),
+    );
+    const { encoded } = build(CONTENT_GS1, 'ascii');
+    // Первые 70 слов исходного потока — данные, дальше идёт заполнение по ISO 16022.
+    expect(encoded.codewords).toEqual(stream.slice(0, 70));
   });
 
   it('авто-режим даёт не больше кодовых слов, чем ASCII', () => {

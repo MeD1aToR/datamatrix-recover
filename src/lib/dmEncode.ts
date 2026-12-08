@@ -6,8 +6,8 @@
  * FNC1 в первой позиции, а для GS1 он и не нужен.
  *
  * Важное для GS1: FNC1 (232) в первой позиции — признак режима GS1 (идентификатор
- * ]d2), а разделитель групп кодируется тоже FNC1, а не GS (30): по GS1 General
- * Specifications разделитель в GS1 DataMatrix должен быть Function 1 Symbol Character.
+ * ]d2). Разделитель групп кодируется либо символом GS (30) — как в кодах
+ * «Честного знака», — либо кодовым словом FNC1 (232) по GS1 General Specifications.
  */
 
 /** Режимы кодирования — номера как в ZXing. */
@@ -18,6 +18,14 @@ export const X12_ENCODATION = 3;
 export const BASE256_ENCODATION = 5;
 
 export type EncodeMode = 'auto' | 'ascii' | 'c40' | 'text' | 'x12' | 'base256';
+
+/**
+ * Как кодируется разделитель групп (GS, 0x1D) в GS1-режиме.
+ * - 'gs' — обычным символом GS, кодовое слово 30: так закодированы коды
+ *   «Честного знака», и только так символ совпадает с исходным.
+ * - 'fnc1' — кодовым словом FNC1 (232) по GS1 General Specifications.
+ */
+export type SeparatorMode = 'gs' | 'fnc1';
 
 export const MODE_NAMES: Record<EncodeMode, string> = {
   auto: 'авто',
@@ -42,13 +50,15 @@ const GS = 0x1d;
 class Context {
   readonly msg: Uint8Array;
   readonly gs1: boolean;
+  readonly separator: SeparatorMode;
   pos = 0;
   codewords: number[] = [];
   newEncoding = -1;
 
-  constructor(msg: Uint8Array, gs1: boolean) {
+  constructor(msg: Uint8Array, gs1: boolean, separator: SeparatorMode) {
     this.msg = msg;
     this.gs1 = gs1;
+    this.separator = separator;
   }
 
   get current(): number {
@@ -63,9 +73,9 @@ class Context {
     return this.msg.length - this.pos;
   }
 
-  /** GS при gs1=true — это разделитель, который кодируется как FNC1. */
+  /** GS при gs1=true — это разделитель групп: FNC1 или обычный символ GS. */
   isFnc1(c: number): boolean {
-    return this.gs1 && c === GS;
+    return this.gs1 && this.separator === 'fnc1' && c === GS;
   }
 
   writeCodeword(cw: number): void {
@@ -109,14 +119,20 @@ function isNativeX12(c: number): boolean {
  * Тест «заглядывания вперёд» из ISO 16022 (шаг K приложения P): выбирает режим,
  * который даст меньше всего кодовых слов.
  */
-function lookAheadTest(msg: Uint8Array, startpos: number, currentMode: number, gs1: boolean): number {
+function lookAheadTest(
+  msg: Uint8Array,
+  startpos: number,
+  currentMode: number,
+  gs1: boolean,
+  separator: SeparatorMode,
+): number {
   if (currentMode === X12_ENCODATION) {
     const endpos = Math.min(startpos + 3, msg.length);
     for (let i = startpos; i < endpos; i += 1) {
       if (!isNativeX12(msg[i])) return ASCII_ENCODATION;
     }
   }
-  return lookAheadTestIntern(msg, startpos, currentMode, gs1);
+  return lookAheadTestIntern(msg, startpos, currentMode, gs1, separator);
 }
 
 function lookAheadTestIntern(
@@ -124,6 +140,7 @@ function lookAheadTestIntern(
   startpos: number,
   currentMode: number,
   gs1: boolean,
+  separator: SeparatorMode,
 ): number {
   if (startpos >= msg.length) return currentMode;
 
@@ -216,8 +233,8 @@ function lookAheadTestIntern(
     else if (isExtendedASCII(c)) charCounts[X] += 13 / 3;
     else charCounts[X] += 10 / 3;
 
-    // шаг Q
-    charCounts[B] += gs1 && c === GS ? 4 : 1;
+    // шаг Q: FNC1 в Base256 стоит 4 кодовых слова, обычный символ GS — одно.
+    charCounts[B] += gs1 && separator === 'fnc1' && c === GS ? 4 : 1;
 
     // шаг R
     if (charsProcessed >= 4) {
@@ -287,7 +304,7 @@ function encodeAscii(ctx: Context): void {
   }
 
   const c = ctx.current;
-  let newMode = lookAheadTest(ctx.msg, ctx.pos, ASCII_ENCODATION, ctx.gs1);
+  let newMode = lookAheadTest(ctx.msg, ctx.pos, ASCII_ENCODATION, ctx.gs1, ctx.separator);
   // X12 умеет не все символы: если текущий символ ему не по зубам — остаёмся в ASCII,
   // иначе кодирование зациклится (ASCII -> X12 -> ASCII -> ...).
   if (newMode === X12_ENCODATION && !isNativeX12(c)) newMode = ASCII_ENCODATION;
@@ -454,7 +471,7 @@ function encodeC40Like(ctx: Context, mode: number): void {
     }
 
     if (buffer.length % 3 === 0) {
-      const newMode = lookAheadTest(ctx.msg, ctx.pos, mode, ctx.gs1);
+      const newMode = lookAheadTest(ctx.msg, ctx.pos, mode, ctx.gs1, ctx.separator);
       if (newMode !== mode) {
         ctx.signalEncoderChange(ASCII_ENCODATION);
         break;
@@ -531,7 +548,7 @@ function encodeX12(ctx: Context, forced = false): void {
     if (forced) continue;
     if (buffer.length % 3 === 0) {
       writeTriplet(ctx, buffer);
-      const newMode = lookAheadTest(ctx.msg, ctx.pos, X12_ENCODATION, ctx.gs1);
+      const newMode = lookAheadTest(ctx.msg, ctx.pos, X12_ENCODATION, ctx.gs1, ctx.separator);
       if (newMode !== X12_ENCODATION) {
         ctx.signalEncoderChange(ASCII_ENCODATION);
         break;
@@ -579,7 +596,7 @@ function encodeBase256(ctx: Context, forced = false): void {
     ctx.pos += 1;
 
     if (forced) continue;
-    const newMode = lookAheadTest(ctx.msg, ctx.pos, BASE256_ENCODATION, ctx.gs1);
+    const newMode = lookAheadTest(ctx.msg, ctx.pos, BASE256_ENCODATION, ctx.gs1, ctx.separator);
     if (newMode !== BASE256_ENCODATION) {
       ctx.signalEncoderChange(ASCII_ENCODATION);
       break;
@@ -624,10 +641,16 @@ const MODE_BY_NAME: Record<Exclude<EncodeMode, 'auto'>, number> = {
 export const FORCED_MODES: EncodeMode[] = ['ascii', 'base256'];
 
 export interface EncodeOptions {
-  /** Режим GS1: FNC1 в первой позиции, разделители — FNC1. По умолчанию true. */
+  /** Режим GS1: FNC1 в первой позиции. По умолчанию true. */
   gs1?: boolean;
   /** Режим кодирования; 'auto' выбирает по ISO 16022. */
   mode?: EncodeMode;
+  /**
+   * Разделитель групп: 'gs' — символом GS (30), как в кодах «Честного знака»,
+   * 'fnc1' — кодовым словом FNC1 (232) по GS1 General Specifications.
+   * По умолчанию 'gs' — только так символ совпадает с исходным кодом.
+   */
+  separator?: SeparatorMode;
 }
 
 /**
@@ -635,8 +658,8 @@ export interface EncodeOptions {
  * При mode='auto' режим выбирается по ISO 16022 (шаг K приложения P).
  */
 export function encodeHighLevel(data: Uint8Array, options: EncodeOptions = {}): EncodeResult {
-  const { gs1 = true, mode = 'auto' } = options;
-  const ctx = new Context(data, gs1);
+  const { gs1 = true, mode = 'auto', separator = 'gs' } = options;
+  const ctx = new Context(data, gs1, separator);
 
   if (gs1) {
     ctx.writeCodeword(FNC1);

@@ -1,7 +1,11 @@
 import { useMemo, useState } from 'react';
 
 import { buildSymbol, bySize, smallestSizeFor, symbolHeight, symbolWidth } from '../lib/dm';
-import { encodeHighLevel, type EncodeMode } from '../lib/dmEncode';
+import {
+  encodeHighLevel,
+  type EncodeMode,
+  type SeparatorMode,
+} from '../lib/dmEncode';
 import { gs1ToBytes, parseGs1Flexible, parseGs1Notation, type Gs1Element } from '../lib/gs1';
 import { matrixToPdf, matrixToPngBlob, matrixToSvg } from '../lib/render';
 import { matrixToZpl } from '../lib/zpl';
@@ -16,8 +20,13 @@ type InputMode = 'notation' | 'element';
 const MODULE_SIZES = [0.25, 0.5, 0.8, 1.0];
 const SYMBOL_SIZES = [26, 32, 36, 40, 44, 48, 52];
 const ENCODE_MODES: { mode: EncodeMode; title: string }[] = [
-  { mode: 'auto', title: 'Авто' },
   { mode: 'ascii', title: 'ASCII' },
+  { mode: 'auto', title: 'Авто (ISO 16022)' },
+  { mode: 'base256', title: 'Base256' },
+];
+const SEPARATORS: { mode: SeparatorMode; title: string }[] = [
+  { mode: 'gs', title: 'GS (как в оригинале)' },
+  { mode: 'fnc1', title: 'FNC1 (по GS1)' },
 ];
 
 interface BuildResult {
@@ -31,10 +40,15 @@ interface BuildResult {
   elementString: string;
 }
 
-function build(elements: Gs1Element[], sizeChoice: number | 'auto', mode: EncodeMode): BuildResult {
+function build(
+  elements: Gs1Element[],
+  sizeChoice: number | 'auto',
+  mode: EncodeMode,
+  separator: SeparatorMode,
+): BuildResult {
   const bytes = gs1ToBytes(elements);
-  // GS1: FNC1 в первой позиции, разделители групп — тоже FNC1 (GS1 General Specifications).
-  const encoded = encodeHighLevel(bytes, { gs1: true, mode });
+  // GS1: FNC1 в первой позиции; разделитель групп — GS (30) или FNC1 (232).
+  const encoded = encodeHighLevel(bytes, { gs1: true, mode, separator });
   const size = sizeChoice === 'auto' ? smallestSizeFor(encoded.codewords.length) : sizeChoice;
   return {
     matrix: buildSymbol(encoded.codewords, bySize(size)),
@@ -55,7 +69,8 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
   const [input, setInput] = useState(initialContent ?? '');
   const [sizeChoice, setSizeChoice] = useState<number | 'auto'>('auto');
   const [moduleMm, setModuleMm] = useState(0.5);
-  const [encodeMode, setEncodeMode] = useState<EncodeMode>('auto');
+  const [encodeMode, setEncodeMode] = useState<EncodeMode>('ascii');
+  const [separator, setSeparator] = useState<SeparatorMode>('gs');
   const [printerDpi, setPrinterDpi] = useState(203);
 
   const { result, error } = useMemo<{ result: BuildResult | null; error: string | null }>(() => {
@@ -66,11 +81,11 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
           ? parseGs1Notation(input.trim())
           : parseGs1Flexible(input.trim()).elements.filter((e) => e.ai !== '');
       if (!elements.length) throw new Error('не найдено ни одной группы AI');
-      return { result: build(elements, sizeChoice, encodeMode), error: null };
+      return { result: build(elements, sizeChoice, encodeMode, separator), error: null };
     } catch (e) {
       return { result: null, error: (e as Error).message };
     }
-  }, [input, mode, sizeChoice, encodeMode]);
+  }, [input, mode, sizeChoice, encodeMode, separator]);
 
   const svgMarkup = useMemo(
     () => (result ? matrixToSvg(result.matrix, { moduleMm, quiet: 4, responsive: true }) : ''),
@@ -203,7 +218,7 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
         </label>
 
         <label className="field">
-          <span>Режим кодирования (ISO 16022)</span>
+          <span>Режим кодирования</span>
           <div className="chip-row">
             {ENCODE_MODES.map((m) => (
               <button
@@ -217,8 +232,30 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
             ))}
           </div>
           <p className="hint" style={{ marginTop: 6 }}>
-            «Авто» выбирает режим по ISO 16022 — символ получается минимального размера.
-            Разделитель групп всегда FNC1, как требует GS1.
+            «ASCII» — так закодированы коды «Честного знака»: цифры идут парами (ISO 16022,
+            п. 5.2.3), и символ совпадает с исходным. «Авто» выбирает режим по ISO 16022 —
+            символ минимального размера, но может отличаться от исходного.
+          </p>
+        </label>
+
+        <label className="field">
+          <span>Разделитель групп</span>
+          <div className="chip-row">
+            {SEPARATORS.map((s) => (
+              <button
+                key={s.mode}
+                className="chip"
+                aria-pressed={separator === s.mode}
+                onClick={() => setSeparator(s.mode)}
+              >
+                {s.title}
+              </button>
+            ))}
+          </div>
+          <p className="hint" style={{ marginTop: 6 }}>
+            «GS» — разделитель кодируется символом GS, как в исходном коде. «FNC1» — по GS1
+            General Specifications разделитель кодируется Function 1 Symbol Character. На чтение
+            это не влияет, на совпадение с оригиналом — да.
           </p>
         </label>
 
