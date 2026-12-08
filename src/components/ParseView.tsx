@@ -12,6 +12,8 @@ interface ParseViewProps {
   recovered?: boolean;
   /** Чем восстановлен: по стёртым словам, по подсказкам или по структуре кода. */
   recovery?: 'erasures' | 'hints' | 'structure';
+  /** Восстановлен только известный фрагмент кода — подпись не восстановлена. */
+  partialNote?: string;
 }
 
 function CopyButton({ text, label = 'Копировать' }: { text: string; label?: string }) {
@@ -33,7 +35,13 @@ function CopyButton({ text, label = 'Копировать' }: { text: string; la
   );
 }
 
-export default function ParseView({ analysis, onGenerate, recovered, recovery }: ParseViewProps) {
+export default function ParseView({
+  analysis,
+  onGenerate,
+  recovered,
+  recovery,
+  partialNote,
+}: ParseViewProps) {
   const elementString = formatElementString(analysis);
   const gs1Badge = analysis.structureOk ? (
     analysis.isGs1 ? (
@@ -57,7 +65,13 @@ export default function ParseView({ analysis, onGenerate, recovered, recovery }:
 
   return (
     <>
-      {recovered && (
+      {partialNote && (
+        <div className="notice warn" style={{ marginBottom: 12 }}>
+          <strong>Восстановлена только часть кода.</strong> {partialNote} Проверка в «Честном знаке»
+          не запускается: код неполный.
+        </div>
+      )}
+      {recovered && !partialNote && (
         <div className="notice warn" style={{ marginBottom: 12 }}>
           {recoveryNote} Сверьте содержимое с этикеткой перед использованием.
         </div>
@@ -94,7 +108,7 @@ export default function ParseView({ analysis, onGenerate, recovered, recovery }:
         <pre className="code-text">{elementString}</pre>
       </div>
 
-      {chzAvailable() && analysis.raw && <ChzCheck code={analysis.raw} />}
+      {chzAvailable() && analysis.raw && !partialNote && <ChzCheck code={analysis.raw} />}
 
       <div className="card">
         <h2>Состав кода</h2>

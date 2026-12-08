@@ -11,6 +11,7 @@ import {
 } from 'zxing-wasm/reader';
 
 import { recoverFromDetector, recoverSymbolReport, type RecoveryHints } from './dmRecover';
+import type { SymbolCorners } from './dmRecover';
 
 let prepared = false;
 
@@ -128,6 +129,10 @@ export interface RecoveredResult {
   size: number;
   /** Найдены ли в тексте введённые значения. */
   confirmed: { gtin: boolean; sn: boolean };
+  /** Восстановлена только известная часть: подпись (91)/(92) — нет. */
+  partial?: boolean;
+  /** Почему восстановление неполное. */
+  note?: string;
 }
 
 /** Итог восстановления: код (если восстановился) и причины неудачи. */
@@ -136,6 +141,93 @@ export interface RecoveryOutcome {
   result: RecoveredResult | null;
   /** Почему не удалось (пусто — удалось). */
   problems: string[];
+}
+
+/**
+ * Восстановление по положениям символа, найденным zxing.
+ *
+ * zxing не прочитал код, но показал, где он стоит — с этого места мы снимаем
+ * матрицу сами и правим ошибки Reed-Solomon.
+ */
+export async function recoverFromPositions(
+  positions: { position: SymbolCorners; imageData: ImageData }[],
+  hints?: RecoveryHints,
+): Promise<RecoveryOutcome> {
+  const problems: string[] = [];
+  for (const item of positions) {
+    const frame = {
+      data: item.imageData.data,
+      width: item.imageData.width,
+      height: item.imageData.height,
+    };
+    const recovered = recoverSymbolReport(frame, item.position, hints);
+    if (recovered.code) {
+      return {
+        result: {
+          text: recovered.code.text,
+          gs1: recovered.code.gs1,
+          mode: recovered.code.mode,
+          errors: recovered.code.errors,
+          size: recovered.code.size,
+          confirmed: recovered.code.confirmed,
+          partial: recovered.code.partial,
+          note: recovered.code.note,
+        },
+        problems: [],
+      };
+    }
+    if (recovered.problems.length && !problems.length) problems.push(...recovered.problems);
+  }
+  return {
+    result: null,
+    problems: problems.length
+      ? problems
+      : ['Восстановить не удалось: повреждений слишком много или код на кадре не найден.'],
+  };
+}
+
+/**
+ * Восстановление собственным детектором — когда zxing символ вообще не нашёл.
+ *
+ * Порядок кадров важен: на бинарном кадре (адаптивный порог) детектор видит
+ * символ заметно лучше, чем на размытом оригинале.
+ */
+export async function recoverByOwnDetector(
+  frames: { label: string; imageData: ImageData }[],
+  hints?: RecoveryHints,
+): Promise<RecoveryOutcome> {
+  const problems: string[] = [];
+  for (const item of frames) {
+    if (!hints?.gtin) break;
+    const frame = {
+      data: item.imageData.data,
+      width: item.imageData.width,
+      height: item.imageData.height,
+    };
+    const found = recoverFromDetector(frame, hints);
+    if (found.code) {
+      return {
+        result: {
+          text: found.code.text,
+          gs1: found.code.gs1,
+          mode: found.code.mode,
+          errors: found.code.errors,
+          size: found.code.size,
+          confirmed: found.code.confirmed,
+          partial: found.code.partial,
+          note: found.code.note,
+        },
+        problems: [],
+      };
+    }
+    if (found.problems.length && !problems.length) problems.push(...found.problems);
+  }
+  return {
+    result: null,
+    problems: problems.length
+      ? problems
+      : ['Восстановить не удалось: повреждений слишком много или код на кадре не найден.'],
+  };
 }
 
 /**
@@ -151,52 +243,28 @@ export async function recoverDataMatrix(
 ): Promise<RecoveryOutcome> {
   prepareScanner();
   const binarizers: BinarizerName[] = ['LocalAverage', 'GlobalHistogram', 'FixedThreshold'];
-  const frame = {
-    data: imageData.data,
-    width: imageData.width,
-    height: imageData.height,
-  };
-
   const problems: string[] = [];
+  const positions: { position: SymbolCorners; imageData: ImageData }[] = [];
+
   for (const binarizer of binarizers) {
     const results = await readBarcodes(imageData, baseReaderOptions({ binarizer, returnErrors: true }));
     for (const result of results) {
       if (!result.position) continue;
-      const recovered = recoverSymbolReport(frame, result.position, hints);
-      if (recovered.code) {
-        return {
-          result: {
-            text: recovered.code.text,
-            gs1: recovered.code.gs1,
-            mode: recovered.code.mode,
-            errors: recovered.code.errors,
-            size: recovered.code.size,
-            confirmed: recovered.code.confirmed,
-          },
-          problems: [],
-        };
-      }
-      if (recovered.problems.length && !problems.length) problems.push(...recovered.problems);
+      positions.push({ position: result.position, imageData });
     }
+  }
+
+  if (positions.length) {
+    const byPositions = await recoverFromPositions(positions, hints);
+    if (byPositions.result) return byPositions;
+    if (byPositions.problems.length && !problems.length) problems.push(...byPositions.problems);
   }
 
   // zxing символ не нашёл — а восстановлению нужны углы. Ищем символ своим
   // детектором: он находит сетку и на замазанном коде.
   if (hints?.gtin) {
-    const found = recoverFromDetector(frame, hints);
-    if (found.code) {
-      return {
-        result: {
-          text: found.code.text,
-          gs1: found.code.gs1,
-          mode: found.code.mode,
-          errors: found.code.errors,
-          size: found.code.size,
-          confirmed: found.code.confirmed,
-        },
-        problems: [],
-      };
-    }
+    const found = await recoverByOwnDetector([{ label: 'кадр', imageData }], hints);
+    if (found.result) return found;
     if (found.problems.length && !problems.length) problems.push(...found.problems);
   }
 

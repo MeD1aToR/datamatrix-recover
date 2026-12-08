@@ -71,26 +71,32 @@ export function layoutVariants(hints: LayoutHints): Layout[] {
   const series = hints.series?.trim() ?? '';
 
   const head: number[] = [FNC1, ...asciiWords(`01${gtin}`)];
-  // Разделитель ставится после поля переменной длины, перед следующей группой.
-  const serial: number[] = sn.length >= 2 ? [...asciiWords(`21${sn}`), GS_WORD] : [];
   const out: Layout[] = [];
 
   for (const withBatch of [false, true]) {
     if (withBatch && series.length < 2) continue;
-    const batch: number[] = withBatch ? [...asciiWords(`10${series}`), GS_WORD] : [];
-    for (const ai of ['92', '93'] as SignatureAi[]) {
-      for (const keyWords of [...KEY_WORD_COUNTS, 0]) {
-        const key: (number | null)[] = [];
-        if (keyWords) {
-          key.push(...asciiWords('91'), ...new Array<number | null>(keyWords).fill(null), GS_WORD);
+    for (const withSeparator of [true, false]) {
+      // Разделитель ставится после поля переменной длины, перед следующей
+      // группой. Но в части кодов его нет — поэтому перебираем оба варианта.
+      const gs = withSeparator ? [GS_WORD] : [];
+      const serial: number[] = sn.length >= 2 ? [...asciiWords(`21${sn}`), ...gs] : [];
+      const batch: number[] = withBatch ? [...asciiWords(`10${series}`), ...gs] : [];
+      for (const ai of ['92', '93'] as SignatureAi[]) {
+        for (const keyWords of [...KEY_WORD_COUNTS, 0]) {
+          const key: (number | null)[] = [];
+          if (keyWords) {
+            key.push(...asciiWords('91'), ...new Array<number | null>(keyWords).fill(null), ...gs);
+          }
+          out.push({
+            words: [...head, ...serial, ...batch, ...key, ...asciiWords(ai)],
+            ai,
+            label:
+              `${withBatch ? 'с серией (10), ' : ''}${withSeparator ? '' : 'без разделителя, '}` +
+              (keyWords
+                ? `ключ подписи (91) из ${keyWords} слов, подпись в теге (${ai})`
+                : `подпись в теге (${ai}) без ключа подписи`),
+          });
         }
-        out.push({
-          words: [...head, ...serial, ...batch, ...key, ...asciiWords(ai)],
-          ai,
-          label: keyWords
-            ? `${withBatch ? 'с серией (10), ' : ''}ключ подписи (91) из ${keyWords} слов, подпись в теге (${ai})`
-            : `${withBatch ? 'с серией (10), ' : ''}подпись в теге (${ai}) без ключа подписи`,
-        });
       }
     }
   }

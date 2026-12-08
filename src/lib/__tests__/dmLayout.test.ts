@@ -24,7 +24,8 @@ describe('раскладка содержимого', () => {
 
   it('известная часть кода состоит из нужных полей', () => {
     const layouts = layoutVariants(hints);
-    expect(layouts.length).toBe(8);
+    // 4 варианта ключа подписи × 2 тега × (с разделителем и без) = 16.
+    expect(layouts.length).toBe(16);
     // Первый вариант: ключ подписи (91) и подпись в теге (92).
     const first = layouts[0];
     expect(first.ai).toBe('92');
@@ -38,6 +39,15 @@ describe('раскладка содержимого', () => {
     expect(first.words.slice(23, 26)).toEqual([null, null, null]);
     expect(first.words[26]).toBe(30);
     expect(first.words[27]).toBe(222);
+  });
+
+  it('есть вариант без разделителя после серийного номера', () => {
+    const layouts = layoutVariants(hints);
+    const withoutSeparator = layouts.find((l) => l.label.includes('без разделителя'));
+    expect(withoutSeparator).toBeDefined();
+    // Без GS после (21): слова идут подряд, «91» — сразу за серийным номером.
+    expect(withoutSeparator!.words.length).toBe(26);
+    expect(withoutSeparator!.words[21]).toBe(221);
   });
 
   it('без GTIN раскладки нет', () => {

@@ -1,12 +1,14 @@
 import { useCallback, useRef, useState } from 'react';
 
-import type { RecoveryHints } from '../lib/dmRecover';
+import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
 import { enhanceVariants, estimateSharpness } from '../lib/preprocess';
 import {
   decodeErrorHint,
   isDecoded,
   readDataMatrix,
+  recoverByOwnDetector,
   recoverDataMatrix,
+  recoverFromPositions,
   type RecoveredResult,
 } from '../lib/scan';
 import { useCameraScanner } from '../hooks/useCameraScanner';
@@ -23,6 +25,10 @@ export interface ScannedCode {
   recovery?: 'erasures' | 'hints' | 'structure';
   /** Подтверждено ли введённым GTIN. */
   gtinConfirmed?: boolean;
+  /** Восстановлена только известная часть кода: подпись не восстановлена. */
+  partial?: boolean;
+  /** Почему восстановление неполное — показывается в разборе. */
+  note?: string;
 }
 
 interface ScannerTabProps {
@@ -47,6 +53,8 @@ function toRecoveredCode(result: RecoveredResult, source: ScannedCode['source'])
     recovered: true,
     recovery: result.mode === 'decoded' ? 'erasures' : result.mode,
     gtinConfirmed: result.confirmed.gtin,
+    partial: result.partial,
+    note: result.note,
   };
 }
 
@@ -125,31 +133,55 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       lastPhotoRef.current = imageData;
 
       // Сначала исходный кадр, затем улучшенные варианты и разные бинаризаторы.
-      const variants = [imageData, ...enhanceVariants(imageData).map((v) => v.imageData)];
+      const variants = [
+        { label: 'исходник', imageData },
+        ...enhanceVariants(imageData),
+      ];
       const binarizers = ['LocalAverage', 'GlobalHistogram', 'FixedThreshold'] as const;
       let failure = null;
+      /** Положения символа, найденные zxing, — по ним будем восстанавливать. */
+      const positions: { position: SymbolCorners; imageData: ImageData }[] = [];
 
       for (const variant of variants) {
         for (const binarizer of binarizers) {
-          const results = await readDataMatrix(variant, { binarizer, returnErrors: true });
+          const results = await readDataMatrix(variant.imageData, {
+            binarizer,
+            returnErrors: true,
+          });
           const found = results.find(isDecoded);
           if (found) {
             onCode(toCode(found, 'file'));
             return;
           }
           failure = results.find((r) => r.error) ?? failure;
+          for (const result of results) {
+            if (result.position) positions.push({ position: result.position, imageData: variant.imageData });
+          }
         }
       }
 
       // Обычное чтение не вышло — пробуем исправить ошибки по введённым значениям.
       const hintValues = hints();
       if (hintValues.gtin) {
-        const outcome = await recoverDataMatrix(imageData, hintValues);
-        if (outcome.result) {
-          onCode(toRecoveredCode(outcome.result, 'file'));
+        if (positions.length) {
+          const byPositions = await recoverFromPositions(positions, hintValues);
+          if (byPositions.result) {
+            onCode(toRecoveredCode(byPositions.result, 'file'));
+            return;
+          }
+        }
+        // zxing символ не нашёл — ищем своим детектором. На бинарном кадре
+        // (адаптивный порог) он видит символ заметно лучше, чем на оригинале.
+        const forDetector = [
+          ...variants.filter((v) => v.label.startsWith('адаптивный порог')),
+          ...variants.filter((v) => !v.label.startsWith('адаптивный порог')),
+        ];
+        const byDetector = await recoverByOwnDetector(forDetector, hintValues);
+        if (byDetector.result) {
+          onCode(toRecoveredCode(byDetector.result, 'file'));
           return;
         }
-        setRecoveryNote(`Восстановить не удалось: ${outcome.problems[0]}`);
+        setRecoveryNote(`Восстановить не удалось: ${byDetector.problems[0]}`);
       }
 
       setPhotoError(
@@ -193,6 +225,14 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       }
       const recovered = outcome.result;
       onCode(toRecoveredCode(recovered, fromPhoto ? 'file' : 'camera'));
+      if (recovered.partial) {
+        setRecoveryNote(
+          recovered.note ??
+            'Восстановлена только известная часть кода: GTIN и серийный номер подтверждены, ' +
+              'криптографическая подпись не восстановлена — снимок повреждён.',
+        );
+        return;
+      }
       const how =
         recovered.mode === 'structure'
           ? 'по структуре кода: известная часть подставлена, крипто-хвост посчитан по ECC'

@@ -61,6 +61,13 @@ export interface RecoveredCode {
   mode: 'decoded' | 'erasures' | 'hints' | 'structure';
   /** Найдены ли в тексте введённые значения (GTIN и SN). */
   confirmed: { gtin: boolean; sn: boolean };
+  /**
+   * Восстановлена только известная часть кода: GTIN и серийный номер
+   * подтвердились, а криптографическая подпись (91)/(92) — нет.
+   */
+  partial?: boolean;
+  /** Почему восстановление неполное — показывается пользователю. */
+  note?: string;
 }
 
 /** Квадратные размеры символов Data Matrix ECC200. */
@@ -310,6 +317,62 @@ function contentProblems(text: string, hints?: RecoveryHints): string[] {
     dateExp: hints?.dateExp,
   }).problems;
 }
+
+/**
+ * Подтвердилась ли известная часть кода: GTIN или серийный номер
+ * с этикетки найдены в восстановленном тексте.
+ */
+function knownPartConfirmed(text: string, hints?: RecoveryHints): boolean {
+  const gtin = hints?.gtin?.replace(/\D/g, '') ?? '';
+  const sn = hints?.sn?.trim() ?? '';
+  if (gtin.length >= 8 && text.includes(gtin)) return true;
+  return sn.length >= 2 && text.includes(sn);
+}
+
+/**
+ * Частичное восстановление: известная часть подтвердилась, а криптографическая
+ * подпись (91)/(92) — нет: снимок повреждён, ECC не выдерживает.
+ *
+ * Возвращаем только известную часть: мусорный хвост в коде не нужен и только
+ * сбивает проверку «Честного знака». Пользователь видит подтверждённые GTIN
+ * и серийный номер и понимает, что подпись восстановить не удалось.
+ */
+function partialCode(
+  text: string,
+  hints: RecoveryHints | undefined,
+  size: number,
+  errors: number,
+  gs1: boolean,
+): RecoveredCode | null {
+  if (!knownPartConfirmed(text, hints)) return null;
+  const gtin = hints?.gtin?.replace(/\D/g, '') ?? '';
+  const sn = hints?.sn?.trim() ?? '';
+  let cut = 0;
+  if (gtin.length >= 8) {
+    const at = text.indexOf(gtin);
+    if (at < 0) return null;
+    cut = at + gtin.length;
+  }
+  if (sn.length >= 2) {
+    const at = text.indexOf(sn);
+    if (at < 0) return null;
+    cut = Math.max(cut, at + sn.length);
+  }
+  if (!cut) return null;
+  const known = text.slice(0, cut);
+  return {
+    text: known,
+    gs1,
+    errors,
+    size,
+    mode: 'structure',
+    confirmed: checkHints(known, hints),
+    partial: true,
+    note:
+      'GTIN и серийный номер подтверждены, криптографическая подпись не восстановлена — ' +
+      'снимок повреждён (залитая печать или блик).',
+  };
+}
 /** Вариант сетки: размер, сдвиг и качество совпадения со структурой. */
 interface GridCandidate {
   size: number;
@@ -328,7 +391,10 @@ function collectCandidates(frame: Frame, corners: SymbolCorners): GridCandidate[
     for (const du of SHIFTS) {
       for (const dv of SHIFTS) {
         const score = structureScore(frame, corners, si, du, dv, win);
-        if (score > 0.5) found.push({ size, du, dv, score });
+        // Порог низкий: у сильно повреждённого символа структура читается
+        // плохо, но правильная сетка всё равно даёт больше совпадений,
+        // чем любая другая. Отсекаем совсем hopeless-варианты.
+        if (score > 0.3) found.push({ size, du, dv, score });
       }
     }
     found.sort((a, b) => b.score - a.score);
@@ -336,6 +402,30 @@ function collectCandidates(frame: Frame, corners: SymbolCorners): GridCandidate[
   }
   candidates.sort((a, b) => b.score - a.score);
   return candidates;
+}
+
+/**
+ * Лучшие сетки по размеру символа: по две на каждый размер.
+ *
+ * Глобальный отбор по оценке структуры обманчив: у сильно повреждённого
+ * символа лучше выглядит маленький размер (меньше ячеек — больше «тёмного»),
+ * а настоящий размер уходит в хвост списка. Поэтому для дорогих стадий
+ * восстановления берём лучшие сетки каждого размера, а не общий топ.
+ */
+function topPerSize(candidates: GridCandidate[], perSize = 2, limit = 12): GridCandidate[] {
+  const groups = new Map<number, GridCandidate[]>();
+  for (const candidate of candidates) {
+    const list = groups.get(candidate.size) ?? [];
+    list.push(candidate);
+    groups.set(candidate.size, list);
+  }
+  const out: GridCandidate[] = [];
+  for (const list of groups.values()) {
+    list.sort((a, b) => b.score - a.score);
+    out.push(...list.slice(0, perSize));
+  }
+  out.sort((a, b) => b.score - a.score);
+  return out.slice(0, limit);
 }
 
 /** Матрица 0/1 по яркостям ячеек. */
@@ -471,8 +561,10 @@ export function calibrateByKnown(
   const threshold = (darkSum / darkCount + lightSum / lightCount) / 2;
 
   let best: { du: number; dv: number; bad: number } | null = null;
-  for (let du = -0.5; du <= 0.5001; du += 0.05) {
-    for (let dv = -0.5; dv <= 0.5001; dv += 0.05) {
+  // Диапазон шире, чем у обычных сдвигов: углы детектора могут указывать
+  // на соседний модуль, и тогда нужный сдвиг выходит за половину модуля.
+  for (let du = -0.75; du <= 0.7501; du += 0.05) {
+    for (let dv = -0.75; dv <= 0.7501; dv += 0.05) {
       // Несовпадения считаем по всем вариантам сразу: длинный префикс
       // (GTIN и серийный номер) весит больше короткого, иначе калибровка
       // цепляется за случайное совпадение в одном поле и берёт не ту сетку.
@@ -665,6 +757,8 @@ function recoverByStructure(
   hints: RecoveryHints,
 ): { code: RecoveredCode | null; problems: string[] } {
   const problems: string[] = [];
+  /** Первый частичный результат: полное восстановление важнее. */
+  let partialCandidate: RecoveredCode | null = null;
   for (const variant of prefixVariants(hints)) {
     const match = matchPrefix(codewords, variant.codewords);
     if (match.ratio < 0.4) continue;
@@ -697,7 +791,12 @@ function recoverByStructure(
       const erased: number[] = [];
       for (let k = 0; k < length; k += 1) erased.push(start + k);
 
-      const fixed = reedSolomonDecodeWithErasures(patched, si, erased, known);
+      // Защищаем от правок и известную часть, и заполнение: и то, и другое
+      // известно точно, а иначе Reed-Solomon «поправит» их и текст станет мусорным.
+      const protectedWords = [...known];
+      for (let i = tailStart; i < si.dataCapacity; i += 1) protectedWords.push(i);
+
+      const fixed = reedSolomonDecodeWithErasures(patched, si, erased, protectedWords);
       if (!fixed) continue;
       const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
       if (!decoded) continue;
@@ -705,6 +804,11 @@ function recoverByStructure(
       if (!decoded.text.includes(variant.text)) continue;
       const found = contentProblems(decoded.text, hints);
       if (found.length) {
+        // Подпись могла не восстановиться — запоминаем известную часть,
+        // но продолжаем: полное восстановление важнее частичного.
+        if (!partialCandidate) {
+          partialCandidate = partialCode(decoded.text, hints, size, fixed.errors, decoded.gs1);
+        }
         if (!problems.length) problems.push(...found);
         continue;
       }
@@ -721,6 +825,7 @@ function recoverByStructure(
       };
     }
   }
+  if (partialCandidate) return { code: partialCandidate, problems: [] };
   return { code: null, problems };
 }
 
@@ -746,6 +851,8 @@ function recoverByLayout(
   const tailCounts = [...tailWordCounts(44), ...tailWordCounts(88)].sort((a, b) => b - a);
   /** Сколько слов подписи не похоже на Base64 — для честного отчёта. */
   let worstTail = 0;
+  /** Первый частичный результат: полное восстановление важнее. */
+  let partialCandidate: RecoveredCode | null = null;
 
   for (const layout of layoutVariants(hints)) {
     const knownCount = layout.words.length;
@@ -778,28 +885,50 @@ function recoverByLayout(
       for (let i = start; i < si.dataCapacity; i += 1) protectedWords.push(i);
 
       // Стирания: ключ подписи (его значение неизвестно) и слова подписи,
-      // не похожие на Base64, плюс наименее уверенные по картинке.
+      // не похожие на Base64 — по снимку они почти наверняка испорчены.
       const certain: number[] = [];
       for (let i = 0; i < knownCount; i += 1) {
         if (layout.words[i] === null) certain.push(i);
       }
-      for (let i = knownCount; i < start; i += 1) {
-        if (!base64.has(trial[i])) certain.push(i);
-      }
+      const tailWords: number[] = [];
+      for (let i = knownCount; i < start; i += 1) tailWords.push(i);
+      const junkTail = tailWords.filter((word) => !base64.has(trial[word]));
       const uncertain = ranking.filter(
-        (word) => !protectedWords.includes(word) && !certain.includes(word),
+        (word) =>
+          !protectedWords.includes(word) &&
+          !certain.includes(word) &&
+          !junkTail.includes(word),
       );
-      worstTail = Math.max(worstTail, certain.length);
+      worstTail = Math.max(worstTail, junkTail.length);
 
+      // Два способа стирания. Сначала точечный: стираем явно испорченные слова
+      // и самые подозрительные по картинке — так подпись восстанавливается
+      // целиком, когда контрольные слова целы. Сплошной (весь хвост) — запасной
+      // вариант для сильно залитых снимков, где хвост не читается вовсе.
+      const plans: number[][] = [];
       for (const extra of [0, 2, 4, 6, 8, 12, 16, 20, 24, 28, 32, 36, 40]) {
-        const erased = [...certain, ...uncertain.slice(0, extra)];
-        if (erased.length > 41) break;
+        plans.push([...certain, ...junkTail, ...uncertain.slice(0, extra)]);
+      }
+      const wholeTail = [...certain];
+      for (const word of tailWords) {
+        if (wholeTail.length >= 41) break;
+        wholeTail.push(word);
+      }
+      plans.push(wholeTail);
+
+      for (const erased of plans) {
+        if (erased.length > 41) continue;
         const fixed = reedSolomonDecodeWithErasures(trial, si, erased, protectedWords);
         if (!fixed) continue;
         const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
         if (!decoded) continue;
         const found = contentProblems(decoded.text, hints);
         if (found.length) {
+          // Подпись могла не восстановиться — запоминаем известную часть,
+          // но продолжаем: полное восстановление важнее частичного.
+          if (!partialCandidate) {
+            partialCandidate = partialCode(decoded.text, hints, size, fixed.errors, decoded.gs1);
+          }
           if (!problems.length) problems.push(...found);
           continue;
         }
@@ -817,6 +946,8 @@ function recoverByLayout(
       }
     }
   }
+
+  if (partialCandidate) return { code: partialCandidate, problems: [] };
 
   if (!problems.length && worstTail > 35) {
     problems.push(
@@ -975,6 +1106,8 @@ export function recoverSymbolReport(
   /** Калибровка сдвига по известным полям — один раз на размер символа. */
   const calibration = new Map<number, { du: number; dv: number } | null>();
   const problems: string[] = [];
+  /** Частичное восстановление: известная часть подтверждена, подпись — нет. */
+  let partialFound: RecoveredCode | null = null;
 
   /** Пробует один способ восстановления по списку сеток. */
   const tryStage = (
@@ -1004,7 +1137,15 @@ export function recoverSymbolReport(
       );
       const matrix = matrixFromValues(values, candidate.size);
       const result = readMatrixWithHints(matrix, candidate.size, values, hints, stage);
-      if (result.code) return result;
+      if (result.code) {
+        // Частичный результат — известная часть подтверждена, подпись нет.
+        // Полное восстановление важнее: запоминаем и продолжаем перебор.
+        if (result.code.partial) {
+          if (!partialFound) partialFound = result.code;
+          continue;
+        }
+        return result;
+      }
       if (result.problems.length && !problems.length) problems.push(...result.problems);
     }
     return { code: null, problems };
@@ -1014,21 +1155,26 @@ export function recoverSymbolReport(
   const plain = tryStage('plain', candidates.slice(0, MAX_CANDIDATES));
   if (plain.code) return plain;
 
-  // 2. Структурное восстановление — по лучшим сеткам: перебор длин дорогой.
+  // 2. Структурное восстановление — по лучшим сеткам каждого размера:
+  //    перебор длин дорогой, но настоящий размер символа не обязан быть
+  //    первым по оценке структуры.
   if (hints?.gtin) {
-    const structure = tryStage('structure', candidates.slice(0, 3));
+    const structure = tryStage('structure', topPerSize(candidates));
     if (structure.code) return structure;
   }
 
   // 3. Подстановка введённого GTIN.
   if (hints?.gtin) {
-    const byHints = tryStage('hints', candidates.slice(0, 3));
+    const byHints = tryStage('hints', topPerSize(candidates));
     if (byHints.code) return byHints;
   }
 
   // 4. Стирания подозрительных слов.
   const byErasures = tryStage('erasures', candidates.slice(0, MAX_CANDIDATES));
   if (byErasures.code) return byErasures;
+
+  // Частичное восстановление — известная часть кода подтверждена.
+  if (partialFound) return { code: partialFound, problems: [] };
 
   return {
     code: null,
@@ -1046,6 +1192,8 @@ export interface DetectorRecoveryOptions {
   sizes?: number[];
   /** Бюджет времени на подгонку углов, мс. */
   budgetMs?: number;
+  /** Общий бюджет времени на весь поиск, мс. */
+  totalMs?: number;
 }
 
 /** Ожидаемое начало кода по введённому GTIN: FNC1 + AI(01) + пары цифр. */
@@ -1060,7 +1208,7 @@ function gtinPrefixCandidates(gtin: string): number[][] {
 }
 
 /** Позиции модулей первых слов кода в области данных. */
-function prefixProbes(si: SymbolInfo, count: number): [number, number][][] {
+export function prefixProbes(si: SymbolInfo, count: number): [number, number][][] {
   const groups = visitMatrix(dataHeight(si), dataWidth(si));
   return groups
     .slice(0, count)
@@ -1074,7 +1222,7 @@ function prefixProbes(si: SymbolInfo, count: number): [number, number][][] {
  * полного чтения символа, а для отбора гипотез этого хватает.
  * Перебираются сдвиги сетки: углы детектора могут указывать на край модуля.
  */
-function prefixMismatch(
+export function prefixMismatch(
   frame: Frame,
   corners: SymbolCorners,
   si: SymbolInfo,
@@ -1134,14 +1282,16 @@ export function recoverFromDetector(
   hints?: RecoveryHints,
   options: DetectorRecoveryOptions = {},
 ): { code: RecoveredCode | null; problems: string[]; tried: number } {
-  const { attempts = 4, sizes = SIZE_PRIORITY, budgetMs = 1200 } = options;
+  const { attempts = 6, sizes = SIZE_PRIORITY, budgetMs = 1200, totalMs = 9000 } = options;
   const problems: string[] = [];
   let tried = 0;
+  const startedAt = Date.now();
 
   const groups = detectCandidatesBySize(frame, sizes, { budgetMs });
   const expected = hints?.gtin ? gtinPrefixCandidates(hints.gtin) : [];
 
   for (const [size, candidates] of groups) {
+    if (Date.now() - startedAt > totalMs) break;
     const si = bySize(size);
     // Отбор по содержимому: гипотеза, где читается известный GTIN, — настоящая.
     const shortlist: { candidate: (typeof candidates)[number]; mismatch: number }[] = [];
@@ -1152,15 +1302,24 @@ export function recoverFromDetector(
         for (const words of expected) {
           mismatch = Math.min(mismatch, prefixMismatch(frame, candidate.corners, si, probes, words));
         }
-        if (mismatch <= 2) shortlist.push({ candidate, mismatch });
+        if (mismatch <= 3) shortlist.push({ candidate, mismatch });
       }
       shortlist.sort((a, b) => a.mismatch - b.mismatch);
     }
     const list = shortlist.length
-      ? shortlist.map((item) => item.candidate)
+      ? [
+          ...shortlist.map((item) => item.candidate),
+          // Отбор по содержимому — приоритет, но не единственный: если гипотеза
+          // читает GTIN плохо (фото сильно повреждено), верная сетка может
+          // остаться вне шортлиста — добавляем лучшие по оценке структуры.
+          ...candidates
+            .slice(0, attempts)
+            .filter((c) => !shortlist.some((item) => item.candidate === c)),
+        ]
       : candidates.slice(0, attempts);
 
-    for (const candidate of list.slice(0, attempts)) {
+    for (const candidate of list.slice(0, attempts * 2)) {
+      if (Date.now() - startedAt > totalMs) break;
       tried += 1;
       const precise = fitCorners(frame, {
         corners: candidate.corners,

@@ -173,3 +173,30 @@ it('фото 3: код восстанавливается поиском по г
   expect(report.code!.confirmed.gtin).toBe(true);
   expect(report.code!.confirmed.sn).toBe(true);
 });
+
+/**
+ * Фото 4: код залит печатью, верх пересвечен — ECC не выдерживает.
+ * Но известная часть (GTIN и серийный номер) читается и подтверждается:
+ * Reed-Solomon восстанавливает стёртый хвост, а текст сверяется с этикеткой.
+ */
+const PHOTO_4 = `${SAMPLES}/user4_sharp.png`;
+const HINTS_4 = { gtin: '04680020187712', sn: '00000KC0HRVGZ' };
+
+it('фото 4: при повреждённом снимке подтверждаются GTIN и серийный номер', () => {
+  if (!existsSync(PHOTO_4)) return;
+  const frame = loadFrame(PHOTO_4);
+  const started = Date.now();
+  const report = recoverFromDetector(frame, HINTS_4, { attempts: 6, budgetMs: 4000, totalMs: 15000 });
+  expect(report.code, `фото 4: ${report.problems.join(' ')}`).not.toBeNull();
+  console.log(
+    `фото 4: восстановлено за ${Date.now() - started} мс (${report.code!.mode}, частично: ${
+      report.code!.partial === true
+    })`,
+  );
+  // Подпись (91)/(92) не восстановилась — восстановлена только известная часть.
+  expect(report.code!.partial).toBe(true);
+  expect(report.code!.text).toContain(HINTS_4.gtin);
+  expect(report.code!.text).toContain(HINTS_4.sn);
+  expect(report.code!.confirmed.gtin).toBe(true);
+  expect(report.code!.confirmed.sn).toBe(true);
+});

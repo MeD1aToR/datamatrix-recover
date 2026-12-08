@@ -85,6 +85,7 @@ export default function App() {
               onGenerate={handleGenerate}
               recovered={code?.recovered}
               recovery={code?.recovery}
+              partialNote={code?.partial ? (code.note ?? 'Криптографическая подпись не восстановлена.') : undefined}
             />
           ) : (
             <div className="card">
