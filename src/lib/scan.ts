@@ -121,7 +121,7 @@ export interface RecoveredResult {
   text: string;
   gs1: boolean;
   /** Чем получено: обычное чтение, по стёртым словам или по подсказкам. */
-  mode: 'decoded' | 'erasures' | 'hints';
+  mode: 'decoded' | 'erasures' | 'hints' | 'structure';
   /** Сколько кодовых слов исправлено. */
   errors: number;
   /** Размер символа в модулях. */

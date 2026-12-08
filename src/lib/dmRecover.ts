@@ -14,6 +14,8 @@ import {
   codewordsFromBitMatrix,
   dataHeight,
   dataWidth,
+  PAD,
+  padCodewords,
   symbolPosition,
   symbolStructure,
   symbolWidth,
@@ -21,6 +23,7 @@ import {
   type SymbolInfo,
 } from './dm';
 import { decodeHighLevel } from './dmDecode';
+import { encodeHighLevel } from './dmEncode';
 import { reedSolomonDecode, reedSolomonDecodeWithErasures } from './rs';
 
 export interface Point {
@@ -46,8 +49,14 @@ export interface Frame {
 export interface RecoveryHints {
   /** GTIN: 13 или 14 цифр. */
   gtin?: string;
-  /** Серийный номер. */
+  /** Серийный номер (CN). */
   sn?: string;
+  /** Серия (номер партии) — обычно AI (10). */
+  series?: string;
+  /** Дата изготовления: 07-2025 или 250707. */
+  dateMade?: string;
+  /** Годен до: 07-2028 или 280707. */
+  dateExp?: string;
 }
 
 export interface RecoveredCode {
@@ -60,7 +69,7 @@ export interface RecoveredCode {
   /** Размер символа в модулях. */
   size: number;
   /** Чем получено: обычное чтение, по стёртым словам или по подсказкам. */
-  mode: 'decoded' | 'erasures' | 'hints';
+  mode: 'decoded' | 'erasures' | 'hints' | 'structure';
   /** Найдены ли в тексте введённые значения (GTIN и SN). */
   confirmed: { gtin: boolean; sn: boolean };
 }
@@ -278,6 +287,131 @@ function checkHints(
   };
 }
 
+/** Дата «07-2025» -> «250707». */
+function normalizeDate(value: string): string {
+  const digits = value.replace(/\D/g, '');
+  if (digits.length === 6) return digits;
+  const match = /^(\d{2})[-/.](\d{2,4})$/.exec(value.trim());
+  if (match) {
+    const year = match[2].length === 4 ? match[2].slice(2) : match[2];
+    return `${match[1]}${year.padStart(2, '0').slice(0, 2)}`;
+  }
+  return digits;
+}
+
+/** AI с фиксированной длиной значения: после них разделитель GS не нужен. */
+const FIXED_LENGTH_AI = new Set(['00', '01', '02', '11', '13', '15', '17', '20', '30', '37']);
+
+/** Вариант известной части кода: её текст и кодовые слова. */
+interface PrefixVariant {
+  /** Текст известной части — как он записан в коде. */
+  text: string;
+  /** Кодовые слова известной части. */
+  codewords: number[];
+}
+
+/** Перестановки полей — порядок дополнительных полей в коде неизвестен. */
+function permutations<T>(items: T[]): T[][] {
+  if (items.length <= 1) return [items];
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const rest = [...items.slice(0, i), ...items.slice(i + 1)];
+    for (const tail of permutations(rest)) out.push([items[i], ...tail]);
+  }
+  return out;
+}
+
+/**
+ * Варианты кодовых слов известной части кода (по полям этикетки).
+ * Различаются составом и порядком дополнительных полей.
+ * Разделитель GS ставится после полей переменной длины — как в кодах «Честного знака».
+ */
+function prefixVariants(hints: RecoveryHints): PrefixVariant[] {
+  const gtin = hints.gtin?.replace(/\D/g, '') ?? '';
+  const sn = hints.sn?.trim() ?? '';
+  if (gtin.length < 8) return [];
+
+  const required: { ai: string; value: string }[] = [{ ai: '01', value: gtin }];
+  if (sn.length >= 2) required.push({ ai: '21', value: sn });
+
+  const optional: { ai: string; value: string }[] = [];
+  if (hints.series?.trim()) optional.push({ ai: '10', value: hints.series.trim() });
+  const made = hints.dateMade ? normalizeDate(hints.dateMade) : '';
+  if (made.length === 6) optional.push({ ai: '11', value: made });
+  const exp = hints.dateExp ? normalizeDate(hints.dateExp) : '';
+  if (exp.length === 6) optional.push({ ai: '15', value: exp });
+
+  const variants: PrefixVariant[] = [];
+  const seen = new Set<string>();
+  // Подмножества дополнительных полей: не все поля есть в каждом коде.
+  for (let mask = 0; mask < 1 << optional.length; mask += 1) {
+    const chosen = optional.filter((_, i) => mask & (1 << i));
+    for (const order of permutations(chosen)) {
+      const list = [...required, ...order];
+      let text = '';
+      let previousVariable = false;
+      for (const part of list) {
+        if (previousVariable) text += '\x1d';
+        text += part.ai + part.value;
+        previousVariable = !FIXED_LENGTH_AI.has(part.ai);
+      }
+      if (seen.has(text)) continue;
+      seen.add(text);
+      const bytes = new Uint8Array(text.length);
+      for (let i = 0; i < text.length; i += 1) bytes[i] = text.charCodeAt(i);
+      const encoded = encodeHighLevel(bytes, { gs1: true, mode: 'ascii', separator: 'gs' });
+      variants.push({ text, codewords: encoded.codewords });
+    }
+  }
+  // Сначала варианты с большим числом полей: чем длиннее известная часть,
+  // тем короче неизвестный хвост — тем меньше слов нужно стереть.
+  variants.sort((a, b) => b.codewords.length - a.codewords.length);
+  return variants;
+}
+
+/** Слово заполнения randomize253 по ISO 16022 (позиция — с единицы). */
+function randomize253Word(index: number): number {
+  const pseudoRandom = ((149 * (index + 1)) % 253) + 1;
+  const temp = PAD + pseudoRandom;
+  return temp <= 254 ? temp : temp - 254;
+}
+
+/**
+ * Где начинается заполнение символа: ищем PAD (129) и следующие за ним слова
+ * randomize253. Самое длинное совпадение — вероятное начало заполнения.
+ */
+function findPaddingStart(codewords: number[], from: number, capacity: number): number {
+  let best = -1;
+  let bestRun = 0;
+  for (let i = from; i < capacity; i += 1) {
+    if (codewords[i] !== PAD) continue;
+    let run = 1;
+    while (i + run < capacity && codewords[i + run] === randomize253Word(i + run)) run += 1;
+    if (run > bestRun) {
+      bestRun = run;
+      best = i;
+    }
+  }
+  return bestRun >= 2 ? best : -1;
+}
+
+/** Где в принятом потоке начинается известная часть и насколько она совпала. */
+function matchPrefix(
+  codewords: number[],
+  prefix: number[],
+): { position: number; ratio: number } {
+  let best = { position: 0, ratio: 0 };
+  for (let p = 0; p + prefix.length <= codewords.length; p += 1) {
+    let same = 0;
+    for (let i = 0; i < prefix.length; i += 1) {
+      if (codewords[p + i] === prefix[i]) same += 1;
+    }
+    const ratio = same / prefix.length;
+    if (ratio > best.ratio) best = { position: p, ratio };
+  }
+  return best;
+}
+
 /** Текст без управляющих символов — похож на настоящее содержимое кода. */
 function looksValid(text: string): boolean {
   if (!text.length) return false;
@@ -304,7 +438,6 @@ function accepts(
   if (hints?.gtin && hints.gtin.replace(/\D/g, '').length >= 8) return confirmed.gtin;
   return true;
 }
-
 /** Вариант сетки: размер, сдвиг и качество совпадения со структурой. */
 interface GridCandidate {
   size: number;
@@ -498,6 +631,72 @@ export function probeSymbol(frame: Frame, corners: SymbolCorners, limit = 8): Pr
 }
 
 /**
+ * Структурное восстановление: известная часть кода подставляется как достоверная,
+ * неизвестный хвост (91)/(92) помечается стёртым, и Reed-Solomon вычисляет хвост
+ * точно — без знания криптоалгоритма.
+ *
+ * Длина хвоста неизвестна, но заполнение после него детерминировано (PAD + randomize253),
+ * поэтому длину можно перебрать: верная даёт согласованное решение ECC.
+ */
+function recoverByStructure(
+  codewords: number[],
+  si: SymbolInfo,
+  size: number,
+  hints: RecoveryHints,
+): RecoveredCode | null {
+  for (const variant of prefixVariants(hints)) {
+    const match = matchPrefix(codewords, variant.codewords);
+    if (match.ratio < 0.4) continue;
+    const start = match.position + variant.codewords.length;
+    const known = variant.codewords.map((_, i) => match.position + i);
+    const maxLength = Math.min(si.rsBlockError, si.dataCapacity - start);
+    if (maxLength < 1) continue;
+
+    // Длины хвоста: сначала самая вероятная (по началу заполнения), потом остальные.
+    const lengths: number[] = [];
+    const padding = findPaddingStart(codewords, start, si.dataCapacity);
+    if (padding > start) lengths.push(padding - start);
+    for (let length = 1; length <= maxLength; length += 1) {
+      if (length === padding - start) continue;
+      lengths.push(length);
+    }
+
+    for (const length of lengths) {
+      if (length > maxLength) continue;
+      const tailStart = start + length;
+
+      const patched = [...codewords];
+      for (let i = 0; i < variant.codewords.length; i += 1) {
+        patched[match.position + i] = variant.codewords[i];
+      }
+      // Заполнение после хвоста: PAD в первой свободной позиции, дальше randomize253.
+      const filler = padCodewords(new Array(tailStart).fill(0), si.dataCapacity);
+      for (let i = tailStart; i < si.dataCapacity; i += 1) patched[i] = filler[i];
+
+      const erased: number[] = [];
+      for (let k = 0; k < length; k += 1) erased.push(start + k);
+
+      const fixed = reedSolomonDecodeWithErasures(patched, si, erased, known);
+      if (!fixed) continue;
+      const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
+      if (!decoded) continue;
+      // Известная часть должна стоять в тексте — иначе это не наш вариант.
+      if (!decoded.text.includes(variant.text)) continue;
+      if (!accepts(decoded.text, 'structure', hints)) continue;
+      return {
+        text: decoded.text,
+        gs1: decoded.gs1,
+        errors: fixed.errors,
+        size,
+        mode: 'structure',
+        confirmed: checkHints(decoded.text, hints),
+      };
+    }
+  }
+  return null;
+}
+
+/**
  * Пытается прочитать матрицу: сначала обычным декодированием, затем по
  * стёртым словам, затем с подсказками пользователя (GTIN/SN).
  */
@@ -506,12 +705,14 @@ function readMatrixWithHints(
   size: number,
   values: Float64Array,
   hints?: RecoveryHints,
+  stage: 'plain' | 'structure' | 'hints' | 'erasures' = 'plain',
 ): RecoveredCode | null {
   const si = bySize(size);
   const codewords = codewordsFromBitMatrix(matrix, si);
 
-  const plain = decodeMatrix(matrix, size);
-  if (plain) {
+  if (stage === 'plain') {
+    const plain = decodeMatrix(matrix, size);
+    if (!plain) return null;
     return {
       ...plain,
       size,
@@ -520,11 +721,17 @@ function readMatrixWithHints(
     };
   }
 
+  if (stage === 'structure') {
+    if (!hints?.gtin) return null;
+    return recoverByStructure(codewords, si, size, hints);
+  }
+
   const suspects = suspectWords(codewords, si, values, size);
 
   // Подсказка: слова GTIN известны точно — подставляем их и защищаем от правок.
   // Пробуем раньше стираний: с подсказкой результат строго проверяется.
-  if (hints?.gtin) {
+  if (stage === 'hints') {
+    if (!hints?.gtin) return null;
     const variants = gtinVariants(hints.gtin);
     for (const variant of variants) {
       for (let pos = 0; pos + variant.length <= si.dataCapacity; pos += 1) {
@@ -550,6 +757,7 @@ function readMatrixWithHints(
         }
       }
     }
+    return null;
   }
 
   // Стирания: чем больше слов помечаем, тем больше ошибок RS осилит.
@@ -585,24 +793,12 @@ export function recoverSymbol(
   const candidates = collectCandidates(frame, corners);
   if (!candidates.length) return null;
 
-  // Сначала пробуем без подсказок — так быстрее и не нужен перебор позиций.
-  for (const candidate of candidates.slice(0, MAX_CANDIDATES)) {
-    const values = sampleGrid(
-      frame,
-      corners,
-      candidate.size,
-      candidate.du,
-      candidate.dv,
-      windowRadius(corners, candidate.size),
-    );
-    const matrix = matrixFromValues(values, candidate.size);
-    const decoded = readMatrixWithHints(matrix, candidate.size, values, hints);
-    if (decoded) return decoded;
-  }
-
-  // С подсказками перебираем и позиции подстановки GTIN — только лучшие сетки.
-  if (hints?.gtin) {
-    for (const candidate of candidates.slice(0, 3)) {
+  /** Пробует один способ восстановления по списку сеток. */
+  const tryStage = (
+    stage: 'plain' | 'structure' | 'hints' | 'erasures',
+    list: GridCandidate[],
+  ): RecoveredCode | null => {
+    for (const candidate of list) {
       const values = sampleGrid(
         frame,
         corners,
@@ -612,10 +808,31 @@ export function recoverSymbol(
         windowRadius(corners, candidate.size),
       );
       const matrix = matrixFromValues(values, candidate.size);
-      const decoded = readMatrixWithHints(matrix, candidate.size, values, hints);
+      const decoded = readMatrixWithHints(matrix, candidate.size, values, hints, stage);
       if (decoded) return decoded;
     }
+    return null;
+  };
+
+  // 1. Обычное чтение — по всем найденным сеткам.
+  const plain = tryStage('plain', candidates.slice(0, MAX_CANDIDATES));
+  if (plain) return plain;
+
+  // 2. Структурное восстановление — по лучшим сеткам: перебор длин дорогой.
+  if (hints?.gtin) {
+    const structure = tryStage('structure', candidates.slice(0, 3));
+    if (structure) return structure;
   }
+
+  // 3. Подстановка введённого GTIN.
+  if (hints?.gtin) {
+    const byHints = tryStage('hints', candidates.slice(0, 3));
+    if (byHints) return byHints;
+  }
+
+  // 4. Стирания подозрительных слов.
+  const byErasures = tryStage('erasures', candidates.slice(0, MAX_CANDIDATES));
+  if (byErasures) return byErasures;
 
   return null;
 }

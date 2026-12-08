@@ -20,7 +20,7 @@ export interface ScannedCode {
   /** Код восстановлен исправлением ошибок, а не прочитан как есть. */
   recovered?: boolean;
   /** Как восстановлено: по стёртым словам или по подсказкам. */
-  recovery?: 'erasures' | 'hints';
+  recovery?: 'erasures' | 'hints' | 'structure';
   /** Подтверждено ли введённым GTIN. */
   gtinConfirmed?: boolean;
 }
@@ -54,6 +54,9 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   const [manual, setManual] = useState('');
   const [gtin, setGtin] = useState('');
   const [sn, setSn] = useState('');
+  const [series, setSeries] = useState('');
+  const [dateMade, setDateMade] = useState('');
+  const [dateExp, setDateExp] = useState('');
   const [busy, setBusy] = useState(false);
   const [photoError, setPhotoError] = useState<string | null>(null);
   const [sharpness, setSharpness] = useState<number | null>(null);
@@ -68,8 +71,11 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     const cleanGtin = gtin.replace(/\D/g, '');
     if (cleanGtin.length >= 8) out.gtin = cleanGtin;
     if (sn.trim().length >= 2) out.sn = sn.trim();
+    if (series.trim()) out.series = series.trim();
+    if (dateMade.trim()) out.dateMade = dateMade.trim();
+    if (dateExp.trim()) out.dateExp = dateExp.trim();
     return out;
-  }, [gtin, sn]);
+  }, [gtin, sn, series, dateMade, dateExp]);
 
   const handleDetected = (result: ReadResult) => {
     onCode(toCode(result, 'camera'));
@@ -187,8 +193,14 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         return;
       }
       onCode(toRecoveredCode(recovered, fromPhoto ? 'file' : 'camera'));
+      const how =
+        recovered.mode === 'structure'
+          ? 'по структуре кода: известная часть подставлена, крипто-хвост посчитан по ECC'
+          : recovered.mode === 'hints'
+            ? 'по подсказкам'
+            : 'по стёртым словам';
       setRecoveryNote(
-        `Код восстановлен: исправлено ${recovered.errors} слов` +
+        `Код восстановлен ${how}: исправлено ${recovered.errors} слов` +
           (recovered.confirmed.gtin ? ', GTIN подтверждён.' : '.'),
       );
     } catch (e) {
@@ -333,7 +345,48 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
               autoCorrect="off"
             />
           </label>
+          <label className="field">
+            <span>Серия</span>
+            <input
+              type="text"
+              value={series}
+              onChange={(e) => setSeries(e.target.value)}
+              placeholder="VX0046"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+            />
+          </label>
+          <label className="field">
+            <span>Дата изготовления</span>
+            <input
+              type="text"
+              value={dateMade}
+              onChange={(e) => setDateMade(e.target.value)}
+              placeholder="07-2025"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+            />
+          </label>
+          <label className="field">
+            <span>Годен до</span>
+            <input
+              type="text"
+              value={dateExp}
+              onChange={(e) => setDateExp(e.target.value)}
+              placeholder="07-2028"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+            />
+          </label>
         </div>
+        <p className="hint">
+          Чем больше полей заполнено, тем короче неизвестная часть кода — тем больше слов
+          Reed-Solomon способен восстановить точно. Крипто-хвост (91)/(92) считается по
+          контрольным словам ECC, без знания алгоритма подписи.
+        </p>
         <button className="btn primary" style={{ marginTop: 10 }} onClick={runRecovery} disabled={busy}>
           {busy ? 'Восстанавливаем…' : 'Восстановить код'}
         </button>

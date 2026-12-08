@@ -8,6 +8,8 @@ interface ParseViewProps {
   onGenerate: (content: string) => void;
   /** Код восстановлен исправлением ошибок — стоит сверить с этикеткой. */
   recovered?: boolean;
+  /** Чем восстановлен: по стёртым словам, по подсказкам или по структуре кода. */
+  recovery?: 'erasures' | 'hints' | 'structure';
 }
 
 function CopyButton({ text, label = 'Копировать' }: { text: string; label?: string }) {
@@ -29,7 +31,7 @@ function CopyButton({ text, label = 'Копировать' }: { text: string; la
   );
 }
 
-export default function ParseView({ analysis, onGenerate, recovered }: ParseViewProps) {
+export default function ParseView({ analysis, onGenerate, recovered, recovery }: ParseViewProps) {
   const elementString = formatElementString(analysis);
   const gs1Badge = analysis.isGs1 ? (
     <span className="badge ok">GS1 · ]d2</span>
@@ -38,12 +40,19 @@ export default function ParseView({ analysis, onGenerate, recovered }: ParseView
   ) : (
     <span className="badge info">введено вручную</span>
   );
+  const recoveryNote =
+    recovery === 'structure'
+      ? 'Код восстановлен по структуре: известная часть подставлена по полям этикетки, ' +
+        'крипто-хвост (91)/(92) посчитан по контрольным словам ECC.'
+      : recovery === 'hints'
+        ? 'Код восстановлен по введённым значениям: GTIN подставлен как достоверный.'
+        : 'Код восстановлен исправлением ошибок.';
 
   return (
     <>
       {recovered && (
         <div className="notice warn" style={{ marginBottom: 12 }}>
-          Код восстановлен исправлением ошибок. Сверьте содержимое с этикеткой перед использованием.
+          {recoveryNote} Сверьте содержимое с этикеткой перед использованием.
         </div>
       )}
       <div className="card">

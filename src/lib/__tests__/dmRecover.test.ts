@@ -2,7 +2,16 @@ import { readFileSync } from 'node:fs';
 
 import { describe, expect, it } from 'vitest';
 
-import { buildSymbolFromStream, bySize } from '../dm';
+import {
+  buildSymbol,
+  buildSymbolFromStream,
+  bySize,
+  dataHeight,
+  dataWidth,
+  symbolPosition,
+  visitMatrix,
+  type SymbolInfo,
+} from '../dm';
 import { recoverSymbol, type Frame, type SymbolCorners } from '../dmRecover';
 
 const GS = String.fromCharCode(0x1d);
@@ -13,6 +22,8 @@ const GTIN = '04660153658471';
 const stream = [...readFileSync(new URL('./fixtures/restored_stream.bin', import.meta.url))];
 const si = bySize(36);
 const { matrix } = buildSymbolFromStream(stream, si);
+/** Сколько слов занимает содержимое кода: дальше идёт заполнение символа. */
+const CONTENT_WORDS = 70;
 
 const MODULE_PX = 6;
 const QUIET = 4;
@@ -68,6 +79,27 @@ function damageWords(indexes: number[]): number[][] {
   return buildSymbolFromStream(words, si).matrix;
 }
 
+/**
+ * Портит указанные кодовые слова прямо в матрице символа:
+ * переворачивает один модуль каждого слова.
+ */
+function damageWordsIn(
+  matrix: number[][],
+  indexes: number[],
+  target: SymbolInfo,
+): number[][] {
+  const copy = matrix.map((row) => [...row]);
+  const groups = visitMatrix(dataHeight(target), dataWidth(target));
+  for (const index of indexes) {
+    const group = groups[index];
+    if (!group) continue;
+    const [r, c] = group[0];
+    const [row, col] = symbolPosition(target, r, c);
+    copy[row][col] = copy[row][col] === 1 ? 0 : 1;
+  }
+  return copy;
+}
+
 describe('Восстановление кода по углам символа', () => {
   it('читает чистый символ', () => {
     const { frame, corners } = render(matrix);
@@ -112,5 +144,24 @@ describe('Восстановление кода по углам символа',
     // Больше 21 повреждённого кодового слова — Reed-Solomon уже не справиться.
     const { frame, corners } = render(corrupt(250));
     expect(recoverSymbol(frame, corners)).toBeNull();
+  });
+
+  it('восстанавливает крипто-хвост по известным полям', () => {
+    // Символ 44x44: там 56 слов ECC, поэтому стёртый хвост (50 слов) помещается.
+    const big = bySize(44);
+    const built = buildSymbol(stream.slice(0, CONTENT_WORDS), big);
+    // Портим слова префикса (их подставим) и хвоста (их посчитает ECC).
+    // Ошибок больше, чем обычный Reed-Solomon осилит, — нужен именно структурный путь.
+    const damaged = damageWordsIn(
+      built,
+      [1, 3, ...Array.from({ length: 30 }, (_, i) => 21 + i)],
+      big,
+    );
+    const { frame, corners } = render(damaged);
+
+    const recovered = recoverSymbol(frame, corners, { gtin: GTIN, sn: '000006JLIGQDQ' });
+    expect(recovered?.text).toBe(EXPECTED);
+    expect(recovered?.mode).toBe('structure');
+    expect(recovered?.confirmed.gtin).toBe(true);
   });
 });
