@@ -2,13 +2,14 @@
  * Глубокий поиск: перебор вариантов сетки с прогрессом и оценкой времени.
  *
  * Обычное восстановление идёт по самым правдоподобным гипотезам и укладывается
- * в несколько секунд. Когда снимок трудный, нужен перебор: все размеры символа,
- * все сдвиги сетки, несколько гипотез детектора на каждый размер.
+ * в несколько секунд. Когда снимок трудный, нужен перебор: все размеры символа
+ * и все гипотезы детектора на каждый размер.
  *
  * Перебор длинный, поэтому он разбит на три хода:
  * 1. **поиск символа** — детектор даёт гипотезы сетки по размерам;
- * 2. **разведка** — по всем размерам и сдвигам считается качество сетки:
- *    совпадение со структурой символа и с известной частью кода;
+ * 2. **разведка** — гипотезы отбираются по известной части кода, и геометрия
+ *    уточняется по ней же: на повреждённом снимке структура символа читается
+ *    плохо, а известное начало кода видно;
  * 3. **разбор** — лучшие сетки доводятся (калибруются по известному началу
  *    кода) и разбираются полностью, со всеми стадиями восстановления.
  *
@@ -16,8 +17,9 @@
  */
 
 import { bySize, wordModulesOf, type SymbolInfo } from './dm';
-import { detectCandidatesBySize, fitCorners, SIZE_PRIORITY } from './dmDetect';
+import { detectCandidatesBySize, SIZE_PRIORITY } from './dmDetect';
 import { normalizeGrid } from './dmLocal';
+import { fitCornersByPrefix, prefixAgreement, prefixBits } from './dmPrefix';
 import {
   knownPrefixVariants,
   matrixFromValues,
@@ -227,8 +229,8 @@ export function calibrateGrid(
 /**
  * Глубокий поиск по кадру.
  *
- * Возвращает полный код, если он нашёлся; иначе — ничего: частичный результат
- * без криптографической подписи кодом не считается.
+ * Возвращает полный код, если он нашёлся; иначе — ничего (частичный результат
+ * без криптографической подписи кодом не считается).
  */
 export function runDeepSearch(
   frame: Frame,
@@ -237,14 +239,12 @@ export function runDeepSearch(
 ): { code: RecoveredCode | null; problems: string[] } {
   const {
     sizes = SIZE_PRIORITY,
-    hypotheses = 3,
-    step = 0.25,
+    hypotheses = 8,
     deep: deepCount = 8,
     timeLimitMs = 0,
     calibrate = true,
   } = options;
   const startedAt = Date.now();
-  const shifts = shiftGrid(step);
   const problems: string[] = [];
 
   const report = (progress: DeepProgress): void => options.onProgress?.(progress);
@@ -258,55 +258,52 @@ export function runDeepSearch(
     elapsedMs: 0,
     etaMs: null,
   });
-  const groups = [...detectCandidatesBySize(frame, sizes, { budgetMs: 2000 })];
-  const counts = new Map<number, number>();
-  for (const [size, candidates] of groups) counts.set(size, candidates.length);
-  const total = deepUnitCount(sizes, hypotheses, shifts, counts);
+  const groups = [...detectCandidatesBySize(frame, sizes, { budgetMs: 20000, fit: 'none' })];
+  const total = groups.reduce((sum, [, list]) => sum + Math.min(list.length, hypotheses), 0);
 
-  // 2. Разведка: по всем размерам и сдвигам ищем лучшие сетки.
+  // 2. Разведка: по каждому размеру отбираем гипотезы по известной части
+  //    кода и уточняем геометрию. На повреждённом снимке структура символа
+  //    читается плохо, а известное начало кода видно — оно и выбирает сетку.
   const best: DeepGrid[] = [];
   let done = 0;
   for (const [size, candidates] of groups) {
     if (options.isCancelled?.()) break;
     if (timeLimitMs && Date.now() - startedAt > timeLimitMs) break;
-    const si = bySize(size);
-    const win = windowRadius(candidates[0].corners, size);
-    for (const candidate of candidates.slice(0, hypotheses)) {
+    const bits = hints?.gtin ? prefixBits(size, hints) : [];
+    const ranked = candidates
+      .map((candidate) => ({
+        candidate,
+        agreement: bits.length ? prefixAgreement(frame, candidate.corners, size, bits) : 0,
+      }))
+      .sort((a, b) => b.agreement - a.agreement || b.candidate.score - a.candidate.score);
+
+    for (const item of ranked.slice(0, hypotheses)) {
       if (options.isCancelled?.()) break;
-      const precise = fitCorners(frame, {
-        corners: candidate.corners,
-        size: candidate.size,
-        score: candidate.score,
+      // Геометрия уточняется по известной части кода: длина края на размытом
+      // снимке меряется неточно, и модуль выходит крупнее или мельче настоящего.
+      const corners = bits.length
+        ? fitCornersByPrefix(frame, item.candidate.corners, size, hints!).corners
+        : item.candidate.corners;
+      best.push({
+        size,
+        du: 0,
+        dv: 0,
+        score: item.agreement,
+        corners,
+        prefix: item.agreement,
       });
-      for (const du of shifts) {
-        for (const dv of shifts) {
-          if (options.isCancelled?.()) break;
-          const values = sampleGrid(frame, precise.corners, size, du, dv, win);
-          const score = gridQuality(values, size, si, hints);
-          best.push({
-            size,
-            du,
-            dv,
-            score,
-            corners: precise.corners,
-            prefix: prefixMatch(values, size, si, hints),
-          });
-          done += 1;
-          if (done % 8 === 0 || done === total) {
-            report({
-              done,
-              total,
-              phase: 'разведка',
-              current: `размер ${size}, сдвиг ${du.toFixed(2)}/${dv.toFixed(2)}`,
-              elapsedMs: Date.now() - startedAt,
-              etaMs: estimateEta(done, total, Date.now() - startedAt),
-            });
-          }
-        }
-      }
+      done += 1;
+      report({
+        done,
+        total,
+        phase: 'разведка',
+        current: `размер ${size}, совпадение ${(item.agreement * 100).toFixed(0)}%`,
+        elapsedMs: Date.now() - startedAt,
+        etaMs: estimateEta(done, total, Date.now() - startedAt),
+      });
     }
   }
-  best.sort((a, b) => b.score - a.score);
+  best.sort((a, b) => b.prefix - a.prefix || b.score - a.score);
   const top = best.slice(0, deepCount);
 
   // 3. Разбор лучших сеток — со всеми стадиями восстановления.
