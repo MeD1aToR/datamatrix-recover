@@ -23,7 +23,7 @@ import {
   wordModulesOf,
   type SymbolInfo,
 } from './dm';
-import { contentProblems } from './dmContent';
+import { contentFailure, contentProblems } from './dmContent';
 import { recoverByContext } from './dmContext';
 import { decodeHighLevel } from './dmDecode';
 import { normalizeGrid } from './dmLocal';
@@ -65,13 +65,6 @@ export interface RecoveredCode {
   mode: 'decoded' | 'erasures' | 'hints' | 'structure' | 'soft';
   /** Найдены ли в тексте введённые значения (GTIN и SN). */
   confirmed: { gtin: boolean; sn: boolean };
-  /**
-   * Восстановлена только известная часть кода: GTIN и серийный номер
-   * подтвердились, а криптографическая подпись (91)/(92) — нет.
-   */
-  partial?: boolean;
-  /** Почему восстановление неполное — показывается пользователю. */
-  note?: string;
 }
 
 /** Квадратные размеры символов Data Matrix ECC200. */
@@ -296,60 +289,11 @@ function matchPrefix(
 }
 
 /**
- * Подтвердилась ли известная часть кода: GTIN или серийный номер
- * с этикетки найдены в восстановленном тексте.
+ * Частичное восстановление не выдаётся: без криптографической подписи
+ * (92)/(93) содержимое бесполезно. Вместо кода возвращаем честное объяснение
+ * (см. contentFailure в dmContent.ts).
  */
-function knownPartConfirmed(text: string, hints?: RecoveryHints): boolean {
-  const gtin = hints?.gtin?.replace(/\D/g, '') ?? '';
-  const sn = hints?.sn?.trim() ?? '';
-  if (gtin.length >= 8 && text.includes(gtin)) return true;
-  return sn.length >= 2 && text.includes(sn);
-}
 
-/**
- * Частичное восстановление: известная часть подтвердилась, а криптографическая
- * подпись (91)/(92) — нет: снимок повреждён, ECC не выдерживает.
- *
- * Возвращаем только известную часть: мусорный хвост в коде не нужен и только
- * сбивает проверку «Честного знака». Пользователь видит подтверждённые GTIN
- * и серийный номер и понимает, что подпись восстановить не удалось.
- */
-function partialCode(
-  text: string,
-  hints: RecoveryHints | undefined,
-  size: number,
-  errors: number,
-  gs1: boolean,
-): RecoveredCode | null {
-  if (!knownPartConfirmed(text, hints)) return null;
-  const gtin = hints?.gtin?.replace(/\D/g, '') ?? '';
-  const sn = hints?.sn?.trim() ?? '';
-  let cut = 0;
-  if (gtin.length >= 8) {
-    const at = text.indexOf(gtin);
-    if (at < 0) return null;
-    cut = at + gtin.length;
-  }
-  if (sn.length >= 2) {
-    const at = text.indexOf(sn);
-    if (at < 0) return null;
-    cut = Math.max(cut, at + sn.length);
-  }
-  if (!cut) return null;
-  const known = text.slice(0, cut);
-  return {
-    text: known,
-    gs1,
-    errors,
-    size,
-    mode: 'structure',
-    confirmed: checkHints(known, hints),
-    partial: true,
-    note:
-      'GTIN и серийный номер подтверждены, криптографическая подпись не восстановлена — ' +
-      'снимок повреждён (залитая печать или блик).',
-  };
-}
 /** Вариант сетки: размер, сдвиг и качество совпадения со структурой. */
 export interface GridCandidate {
   size: number;
@@ -673,8 +617,6 @@ function recoverByStructure(
   hints: RecoveryHints,
 ): { code: RecoveredCode | null; problems: string[] } {
   const problems: string[] = [];
-  /** Первый частичный результат: полное восстановление важнее. */
-  let partialCandidate: RecoveredCode | null = null;
   for (const variant of prefixVariants(hints)) {
     const match = matchPrefix(codewords, variant.codewords);
     if (match.ratio < 0.4) continue;
@@ -720,12 +662,9 @@ function recoverByStructure(
       if (!decoded.text.includes(variant.text)) continue;
       const found = contentProblems(decoded.text, hints);
       if (found.length) {
-        // Подпись могла не восстановиться — запоминаем известную часть,
-        // но продолжаем: полное восстановление важнее частичного.
-        if (!partialCandidate) {
-          partialCandidate = partialCode(decoded.text, hints, size, fixed.errors, decoded.gs1);
-        }
-        if (!problems.length) problems.push(...found);
+        // Подпись не восстановилась — код не выдаём, но продолжаем перебор:
+        // на другой длине хвоста решение может сойтись полностью.
+        if (!problems.length) problems.push(...contentFailure(decoded.text, hints, found));
         continue;
       }
       return {
@@ -741,10 +680,8 @@ function recoverByStructure(
       };
     }
   }
-  if (partialCandidate) return { code: partialCandidate, problems: [] };
   return { code: null, problems };
 }
-
 /**
  * Восстановление по известной раскладке содержимого.
  *
@@ -770,8 +707,6 @@ function recoverByLayout(
   const tailCounts = [...tailWordCounts(44), ...tailWordCounts(88)].sort((a, b) => b - a);
   /** Сколько слов подписи не похоже на Base64 — для честного отчёта. */
   let worstTail = 0;
-  /** Первый частичный результат: полное восстановление важнее. */
-  let partialCandidate: RecoveredCode | null = null;
 
   for (const layout of layoutVariants(hints)) {
     const knownCount = layout.words.length;
@@ -843,12 +778,8 @@ function recoverByLayout(
         if (!decoded) continue;
         const found = contentProblems(decoded.text, hints);
         if (found.length) {
-          // Подпись могла не восстановиться — запоминаем известную часть,
-          // но продолжаем: полное восстановление важнее частичного.
-          if (!partialCandidate) {
-            partialCandidate = partialCode(decoded.text, hints, size, fixed.errors, decoded.gs1);
-          }
-          if (!problems.length) problems.push(...found);
+          // Подпись не восстановилась — код не выдаём, перебор продолжаем.
+          if (!problems.length) problems.push(...contentFailure(decoded.text, hints, found));
           continue;
         }
         return {
@@ -865,8 +796,6 @@ function recoverByLayout(
       }
     }
   }
-
-  if (partialCandidate) return { code: partialCandidate, problems: [] };
 
   if (!problems.length && worstTail > 35) {
     problems.push(
@@ -927,7 +856,7 @@ function recoverBySoft(
       if (!decoded) continue;
       const found = contentProblems(decoded.text, hints);
       if (found.length) {
-        if (!problems.length) problems.push(...found);
+        if (!problems.length) problems.push(...contentFailure(decoded.text, hints, found));
         continue;
       }
       // Заполнение символа детерминировано: если оно не сходится, решение
@@ -980,8 +909,6 @@ export function readMatrixWithHints(
 
   if (stage === 'structure') {
     if (!hints?.gtin) return { code: null, problems };
-    /** Частичный результат: известная часть подтверждена, подпись — нет. */
-    let partial: RecoveredCode | null = null;
     // Сначала раскладка с точными длинами сегментов, затем — подбор длины хвоста,
     // затем — подстановка известного контекста с мягкой оценкой повреждений.
     const attempts = [
@@ -991,11 +918,10 @@ export function readMatrixWithHints(
     ];
     for (const attempt of attempts) {
       const result = attempt();
-      if (result.code && !result.code.partial) return result;
-      if (result.code?.partial && !partial) partial = result.code;
+      if (result.code) return result;
       if (result.problems.length && !problems.length) problems.push(...result.problems);
     }
-    return { code: partial, problems: partial ? [] : problems };
+    return { code: null, problems };
   }
 
   if (stage === 'soft') {
@@ -1023,7 +949,7 @@ export function readMatrixWithHints(
           if (!decoded) continue;
           const found = contentProblems(decoded.text, hints);
           if (found.length) {
-            if (!problems.length) problems.push(...found);
+            if (!problems.length) problems.push(...contentFailure(decoded.text, hints, found));
             continue;
           }
           return {
@@ -1051,7 +977,7 @@ export function readMatrixWithHints(
     if (!decoded) continue;
     const found = contentProblems(decoded.text, hints);
     if (found.length) {
-      if (!problems.length) problems.push(...found);
+      if (!problems.length) problems.push(...contentFailure(decoded.text, hints, found));
       continue;
     }
     return {

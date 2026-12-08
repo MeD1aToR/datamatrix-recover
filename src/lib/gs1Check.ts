@@ -75,6 +75,17 @@ export function signatureLength(value: string): number | null {
 }
 
 /**
+ * Есть ли в содержимом группа с криптографической подписью (92) или (93).
+ *
+ * Без такой группы код маркировки бесполезен: подпись не восстановлена.
+ */
+export function hasSignature(text: string): boolean {
+  const prepared = text.replace(GS_ALIASES, String.fromCharCode(GS));
+  const parsed = parseGs1ElementString(prepared);
+  return parsed.elements.some((el) => el.ai === '92' || el.ai === '93');
+}
+
+/**
  * Проверяет, что содержимое кода — правдоподобный код маркировки.
  * Пустой результат problems означает, что всё сходится.
  */

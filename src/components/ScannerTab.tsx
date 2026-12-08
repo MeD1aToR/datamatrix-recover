@@ -26,10 +26,6 @@ export interface ScannedCode {
   recovery?: 'erasures' | 'hints' | 'structure' | 'soft';
   /** Подтверждено ли введённым GTIN. */
   gtinConfirmed?: boolean;
-  /** Восстановлена только известная часть кода: подпись не восстановлена. */
-  partial?: boolean;
-  /** Почему восстановление неполное — показывается в разборе. */
-  note?: string;
 }
 
 interface ScannerTabProps {
@@ -54,8 +50,6 @@ function toRecoveredCode(result: RecoveredResult, source: ScannedCode['source'])
     recovered: true,
     recovery: result.mode === 'decoded' ? 'erasures' : result.mode,
     gtinConfirmed: result.confirmed.gtin,
-    partial: result.partial,
-    note: result.note,
   };
 }
 
@@ -115,8 +109,6 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           errors: found.errors,
           size: found.size,
           confirmed: found.confirmed,
-          partial: found.partial,
-          note: found.note,
         },
         lastPhotoRef.current ? 'file' : 'camera',
       ),
@@ -187,17 +179,11 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
 
       // Обычное чтение не вышло — пробуем исправить ошибки по введённым значениям.
       const hintValues = hints();
-      /** Частичный результат: известная часть подтверждена, подпись — нет. */
-      let partial: RecoveredResult | null = null;
       if (hintValues.gtin && positions.length) {
         const byPositions = await recoverFromPositions(positions, hintValues);
         if (byPositions.result) {
-          // Частичный результат не завершает поиск: ниже идёт путь с детектором.
-          if (!byPositions.result.partial) {
-            onCode(toRecoveredCode(byPositions.result, 'file'));
-            return;
-          }
-          partial = byPositions.result;
+          onCode(toRecoveredCode(byPositions.result, 'file'));
+          return;
         }
       }
       // zxing символ не нашёл — ищем своим детектором. На бинарном кадре
@@ -210,21 +196,12 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         ];
         const byDetector = await recoverByOwnDetector(forDetector, hintValues);
         if (byDetector.result) {
-          if (!byDetector.result.partial) {
-            onCode(toRecoveredCode(byDetector.result, 'file'));
-            return;
-          }
-          if (!partial) partial = byDetector.result;
+          onCode(toRecoveredCode(byDetector.result, 'file'));
+          return;
         }
-        if (!partial) {
-          setRecoveryNote(
-            `Восстановить не удалось: ${byDetector.problems[0] ?? 'повреждений слишком много'}`,
-          );
-        }
-      }
-      if (partial) {
-        onCode(toRecoveredCode(partial, 'file'));
-        return;
+        setRecoveryNote(
+          `Восстановить не удалось: ${byDetector.problems[0] ?? 'повреждений слишком много'}`,
+        );
       }
 
       setPhotoError(
@@ -268,14 +245,6 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       }
       const recovered = outcome.result;
       onCode(toRecoveredCode(recovered, fromPhoto ? 'file' : 'camera'));
-      if (recovered.partial) {
-        setRecoveryNote(
-          recovered.note ??
-            'Восстановлена только известная часть кода: GTIN и серийный номер подтверждены, ' +
-              'криптографическая подпись не восстановлена — снимок повреждён.',
-        );
-        return;
-      }
       const how =
         recovered.mode === 'structure'
           ? 'по структуре кода: известная часть подставлена, крипто-хвост посчитан по ECC'

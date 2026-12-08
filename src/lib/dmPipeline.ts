@@ -65,7 +65,7 @@ export interface StageReport {
   /** Сколько вариантов сетки перебрала. */
   tried: number;
   /** Чем закончилась. */
-  outcome: 'code' | 'partial' | 'none';
+  outcome: 'code' | 'none';
 }
 
 /** Итог восстановления: код (если восстановился) и причины неудачи. */
@@ -136,8 +136,6 @@ export function recoverPipeline(
   /** Калибровка сдвига по известным полям — один раз на размер символа. */
   const calibration = new Map<number, { du: number; dv: number } | null>();
   const problems: string[] = [];
-  /** Частичное восстановление: известная часть подтверждена, подпись — нет. */
-  let partialFound: RecoveredCode | null = null;
 
   /** Пробует один способ восстановления по списку сеток. */
   const tryStage = (
@@ -145,7 +143,6 @@ export function recoverPipeline(
     list: GridCandidate[],
   ): { code: RecoveredCode | null; problems: string[] } => {
     let tried = 0;
-    let partial = false;
     const stageStart = Date.now();
     /** Лучший найденный код: угадывающая сетка даёт больше ошибок, чем верная. */
     let best: RecoveredCode | null = null;
@@ -174,13 +171,6 @@ export function recoverPipeline(
       const matrix = matrixFromValues(values, candidate.size);
       const result = readMatrixWithHints(matrix, candidate.size, values, hints, stage);
       if (result.code) {
-        // Частичный результат — известная часть подтверждена, подпись нет.
-        // Полное восстановление важнее: запоминаем и продолжаем перебор.
-        if (result.code.partial) {
-          partial = true;
-          if (!partialFound) partialFound = result.code;
-          continue;
-        }
         // Из нескольких прочитанных кодов берём тот, где ошибок меньше:
         // сетка, смещённая на пол-модуля, тоже иногда «читается», но хуже.
         if (!best || result.code.errors < best.errors) best = result.code;
@@ -204,7 +194,7 @@ export function recoverPipeline(
       title: STAGE_TITLES[stage],
       ms: Date.now() - stageStart,
       tried,
-      outcome: partial ? 'partial' : 'none',
+      outcome: 'none',
     });
     return { code: null, problems };
   };
@@ -239,9 +229,7 @@ export function recoverPipeline(
   const bySoft = tryStage('soft', topPerSize(candidates, 2, 6));
   if (bySoft.code) return { ...bySoft, stages, ms: Date.now() - startedAt };
 
-  // Частичное восстановление — известная часть кода подтверждена.
-  if (partialFound) return { code: partialFound, problems: [], stages, ms: Date.now() - startedAt };
-
+  // Код не восстановлен: без криптографической подписи результат не выдаётся.
   return {
     code: null,
     problems: problems.length
@@ -296,8 +284,6 @@ export function recoverFromDetector(
   const { attempts = 6, sizes = SIZE_PRIORITY, budgetMs = 1200, totalMs = 9000 } = options;
   const problems: string[] = [];
   let tried = 0;
-  /** Частичный результат: известная часть подтверждена, подпись — нет. */
-  let partialFound: RecoveredCode | null = null;
   const startedAt = Date.now();
 
   const groups = detectCandidatesBySize(frame, sizes, { budgetMs });
@@ -341,16 +327,10 @@ export function recoverFromDetector(
       });
       const report = recoverSymbolReport(frame, precise.corners, hints);
       if (report.code) {
-        // Частичный результат не прерывает поиск: подпись могла восстановиться
-        // на другой гипотезе, а полное восстановление важнее.
-        if (report.code.partial) {
-          if (!partialFound) partialFound = report.code;
-          continue;
-        }
         return { code: report.code, problems: [], tried };
       }
       if (report.problems.length && !problems.length) problems.push(...report.problems);
     }
   }
-  return { code: partialFound, problems: partialFound ? [] : problems, tried };
+  return { code: null, problems, tried };
 }

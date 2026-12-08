@@ -51,8 +51,6 @@ export interface DeepProgress {
   etaMs: number | null;
   /** Найден полный код — поиск можно прервать. */
   code?: RecoveredCode;
-  /** Найден только известный фрагмент — код целиком пока нет. */
-  partial?: RecoveredCode;
 }
 
 /** Настройки глубокого поиска. */
@@ -229,8 +227,8 @@ export function calibrateGrid(
 /**
  * Глубокий поиск по кадру.
  *
- * Возвращает полный код, если он нашёлся; иначе — частичный (известная часть
- * подтверждена) или ничего.
+ * Возвращает полный код, если он нашёлся; иначе — ничего: частичный результат
+ * без криптографической подписи кодом не считается.
  */
 export function runDeepSearch(
   frame: Frame,
@@ -248,7 +246,6 @@ export function runDeepSearch(
   const startedAt = Date.now();
   const shifts = shiftGrid(step);
   const problems: string[] = [];
-  let partialFound: RecoveredCode | null = null;
 
   const report = (progress: DeepProgress): void => options.onProgress?.(progress);
 
@@ -339,10 +336,6 @@ export function runDeepSearch(
         if (result.problems.length && !problems.length) problems.push(...result.problems);
         continue;
       }
-      if (result.code.partial) {
-        if (!partialFound) partialFound = result.code;
-        continue;
-      }
       report({
         done: total + deepDone,
         total: total + deepTotal,
@@ -360,10 +353,9 @@ export function runDeepSearch(
     done: total + deepDone,
     total: total + deepTotal,
     phase: 'готово',
-    current: partialFound ? 'восстановлена известная часть' : 'код не восстановлен',
+    current: 'код не восстановлен',
     elapsedMs: Date.now() - startedAt,
     etaMs: 0,
-    partial: partialFound ?? undefined,
   });
-  return { code: partialFound, problems: partialFound ? [] : problems };
+  return { code: null, problems };
 }

@@ -25,7 +25,7 @@
  */
 
 import { padCodewords, wordModulesOf, type SymbolInfo } from './dm';
-import { contentProblems } from './dmContent';
+import { contentFailure, contentProblems } from './dmContent';
 import { decodeHighLevel } from './dmDecode';
 import { base64Codewords, layoutVariants, paddingScore } from './dmLayout';
 import { localLevels } from './dmLocal';
@@ -110,8 +110,8 @@ function wordModules(si: SymbolInfo, word: number): [number, number][] | null {
 /**
  * Восстановление с подстановкой известного контекста.
  *
- * Возвращает полный код, если он восстановился; иначе — частичный (известная
- * часть подтверждена) или ничего.
+ * Возвращает полный код, если он восстановился; иначе — ничего: частичный
+ * результат без криптографической подписи кодом не считается.
  */
 export function recoverByContext(
   codewords: number[],
@@ -128,8 +128,6 @@ export function recoverByContext(
     pads = 4,
   } = options;
   const problems: string[] = [];
-  /** Частичный результат: известная часть подтверждена, подпись — нет. */
-  let partialFound: RecoveredCode | null = null;
 
   const probs = moduleProbabilities(values, size, otsu(values));
   const confidences = wordConfidences(si, probs, size);
@@ -201,10 +199,8 @@ export function recoverByContext(
         if (!decoded) continue;
         const found = contentProblems(decoded.text, hints);
         if (found.length) {
-          if (!partialFound) {
-            partialFound = partial(decoded.text, hints, size, fixed.errors, decoded.gs1);
-          }
-          if (!problems.length) problems.push(...found);
+          // Подпись не восстановилась — код не выдаём, перебор продолжаем.
+          if (!problems.length) problems.push(...contentFailure(decoded.text, hints, found));
           continue;
         }
         return {
@@ -239,7 +235,7 @@ export function recoverByContext(
     }
   }
 
-  return { code: partialFound, problems: partialFound ? [] : problems };
+  return { code: null, problems };
 }
 
 /**
@@ -320,45 +316,5 @@ function tryDecode(
     size,
     mode: 'structure',
     confirmed: { gtin: !!hints.gtin, sn: !!hints.sn },
-  };
-}
-
-/**
- * Частичный результат: известная часть подтверждена, подпись — нет.
- * Возвращаем только известную часть: мусорный хвост в коде не нужен.
- */
-function partial(
-  text: string,
-  hints: RecoveryHints,
-  size: number,
-  errors: number,
-  gs1: boolean,
-): RecoveredCode | null {
-  const gtin = hints.gtin?.replace(/\D/g, '') ?? '';
-  const sn = hints.sn?.trim() ?? '';
-  let cut = 0;
-  if (gtin.length >= 8) {
-    const at = text.indexOf(gtin);
-    if (at < 0) return null;
-    cut = at + gtin.length;
-  }
-  if (sn.length >= 2) {
-    const at = text.indexOf(sn);
-    if (at < 0) return null;
-    cut = Math.max(cut, at + sn.length);
-  }
-  if (!cut) return null;
-  const known = text.slice(0, cut);
-  return {
-    text: known,
-    gs1,
-    errors,
-    size,
-    mode: 'structure',
-    confirmed: { gtin: gtin.length >= 8 && known.includes(gtin), sn: sn.length >= 2 && known.includes(sn) },
-    partial: true,
-    note:
-      'GTIN и серийный номер подтверждены, криптографическая подпись не восстановлена — ' +
-      'снимок повреждён (залитая печать или блик).',
   };
 }

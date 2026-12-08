@@ -79,8 +79,9 @@ describe('Конвейер восстановления', () => {
     // показать весь порядок проб и время каждой стадии.
     const { frame, corners } = render(corrupt(250));
     const report = recoverPipeline(frame, corners, { gtin: GTIN, sn: '000006JLIGQDQ' });
-    // Частичное восстановление допустимо, полное — нет.
-    expect(report.code?.partial === true || report.code === null).toBe(true);
+    // Без криптографической подписи код не выдаётся — даже если известная
+    // часть подтвердилась.
+    expect(report.code).toBeNull();
     expect(report.code?.text).not.toBe(EXPECTED);
     const names = report.stages.map((stage) => stage.name);
     expect(names).toContain('plain');

@@ -77,18 +77,17 @@ describe('Поиск кода по найденным положениям си�
     );
 
     expect(outcome.result).not.toBeNull();
-    expect(outcome.result?.partial).toBeFalsy();
     expect(outcome.result?.text).toBe(EXPECTED);
   });
 
-  it('частичный результат возвращается, если полного нет', async () => {
+  it('без криптографической подписи результатом не считается', async () => {
     const broken = render(corrupt(250));
     const outcome = await recoverFromPositions(
       [{ position: broken.corners, imageData: broken.frame as unknown as ImageData }],
       HINTS,
     );
-    expect(outcome.result?.partial).toBe(true);
-    expect(outcome.result?.text).toContain(HINTS.gtin);
-    expect(outcome.problems).toHaveLength(0);
+    // Частичный результат кодом не считается: без (92)/(93) содержимое бесполезно.
+    expect(outcome.result).toBeNull();
+    expect(outcome.problems.join(' ')).toContain('подпись');
   });
 });

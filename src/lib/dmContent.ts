@@ -6,7 +6,7 @@
  * хвост должен отсеиваться одинаково.
  */
 
-import { checkContent } from './gs1Check';
+import { checkContent, hasSignature } from './gs1Check';
 import type { RecoveryHints } from './dmRecover';
 
 /** Текст без управляющих символов — похож на настоящее содержимое кода. */
@@ -34,4 +34,36 @@ export function contentProblems(text: string, hints?: RecoveryHints): string[] {
     dateMade: hints?.dateMade,
     dateExp: hints?.dateExp,
   }).problems;
+}
+
+/**
+ * Известная часть подтверждена, а криптографической подписи нет.
+ *
+ * Такой результат кодом не считается: без (92)/(93) содержимое бесполезно.
+ * Возвращаем честное объяснение — вместо «восстановленного» кода.
+ */
+export function missingSignatureNote(text: string, hints?: RecoveryHints): string | null {
+  if (hasSignature(text)) return null;
+  const gtin = hints?.gtin?.replace(/\D/g, '') ?? '';
+  const sn = hints?.sn?.trim() ?? '';
+  const confirmed =
+    (gtin.length >= 8 && text.includes(gtin)) || (sn.length >= 2 && text.includes(sn));
+  if (!confirmed) return null;
+  return (
+    'GTIN и серийный номер подтверждены, но криптографическая подпись (92) не восстановлена — ' +
+    'код не восстановлен.'
+  );
+}
+
+/**
+ * Проблемы содержимого кода. Если подписи нет, а известная часть подтверждена,
+ * говорим об этом прямо — общий список проблем тут бесполезен.
+ */
+export function contentFailure(
+  text: string,
+  hints: RecoveryHints | undefined,
+  found: string[],
+): string[] {
+  const note = missingSignatureNote(text, hints);
+  return note ? [note] : found;
 }
