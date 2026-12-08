@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 
 import { enhanceVariants, estimateSharpness } from '../lib/preprocess';
-import { isDecoded, readDataMatrix } from '../lib/scan';
+import { decodeErrorHint, isDecoded, readDataMatrix } from '../lib/scan';
 import { useCameraScanner } from '../hooks/useCameraScanner';
 import type { ReadResult } from 'zxing-wasm/reader';
 
@@ -30,13 +30,14 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   const [busy, setBusy] = useState(false);
   const [photoError, setPhotoError] = useState<string | null>(null);
   const [sharpness, setSharpness] = useState<number | null>(null);
+  const [hint, setHint] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const handleDetected = (result: ReadResult) => {
     onCode(toCode(result, 'camera'));
   };
 
-  const scanner = useCameraScanner(handleDetected);
+  const scanner = useCameraScanner(handleDetected, setHint);
 
   /** Камера в браузере доступна только в защищённом контексте (https или localhost). */
   const cameraAvailable = window.isSecureContext;
@@ -71,22 +72,26 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
 
       setSharpness(estimateSharpness(imageData));
 
-      // Сначала пробуем исходный кадр, затем улучшенные варианты.
+      // Сначала исходный кадр, затем улучшенные варианты и разные бинаризаторы.
       const variants = [imageData, ...enhanceVariants(imageData).map((v) => v.imageData)];
       const binarizers = ['LocalAverage', 'GlobalHistogram', 'FixedThreshold'] as const;
+      let failure = null;
 
       for (const variant of variants) {
         for (const binarizer of binarizers) {
-          const results = await readDataMatrix(variant, { binarizer });
+          const results = await readDataMatrix(variant, { binarizer, returnErrors: true });
           const found = results.find(isDecoded);
           if (found) {
             onCode(toCode(found, 'file'));
             return;
           }
+          failure = results.find((r) => r.error) ?? failure;
         }
       }
       setPhotoError(
-        'Код на фото не распознан. Попробуйте снимок ближе, ровнее, без бликов — или введите содержимое вручную.',
+        failure
+          ? decodeErrorHint(failure) ?? 'Код на фото не распознан.'
+          : 'Код на фото не распознан. Попробуйте снимок ближе, ровнее, без бликов — или введите содержимое вручную.',
       );
     } catch (e) {
       setPhotoError(`Не удалось обработать фото: ${(e as Error).message}`);
@@ -137,6 +142,31 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
               {scanner.torchOn ? 'Выключить свет' : 'Включить свет'}
             </button>
           )}
+          {scanner.zoomAvailable && scanner.state === 'running' && (
+            <>
+              <button
+                className="btn"
+                aria-pressed={scanner.zoom === 1}
+                onClick={() => scanner.setZoom(1)}
+              >
+                1×
+              </button>
+              <button
+                className="btn"
+                aria-pressed={scanner.zoom === 2}
+                onClick={() => scanner.setZoom(2)}
+              >
+                2×
+              </button>
+              <button
+                className="btn"
+                aria-pressed={scanner.zoom === 4}
+                onClick={() => scanner.setZoom(4)}
+              >
+                4×
+              </button>
+            </>
+          )}
           <button className="btn" onClick={() => fileRef.current?.click()} disabled={busy}>
             {busy ? 'Обработка…' : 'Выбрать фото'}
           </button>
@@ -156,6 +186,11 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         {scanner.error && (
           <div className="notice warn" style={{ marginTop: 12 }}>
             {scanner.error}
+          </div>
+        )}
+        {hint && (
+          <div className="notice info" style={{ marginTop: 12 }}>
+            {hint}
           </div>
         )}
         {!cameraAvailable && (

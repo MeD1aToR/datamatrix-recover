@@ -1,26 +1,44 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import { isDecoded, readDataMatrix } from '../lib/scan';
+import { averageFrames, enhanceVariants } from '../lib/preprocess';
+import { decodeErrorHint, isDecoded, readDataMatrix } from '../lib/scan';
 import type { ReadResult } from 'zxing-wasm/reader';
 
 export type ScannerState = 'idle' | 'starting' | 'running' | 'error';
 
-const MAX_SIDE = 720;
-const MIN_INTERVAL_MS = 140;
+/** Быстрый проход: кадр уменьшен, декод быстрый — на каждый кадр. */
+const FAST_SIDE = 960;
+/** Усиленный проход: почти полное разрешение камеры, с предобработкой — через несколько кадров. */
+const FULL_SIDE = 1600;
+const MIN_INTERVAL_MS = 120;
+/** Каждый N-й кадр — усиленный проход. */
+const STRONG_EVERY = 4;
+const ZOOM_STEPS = [1, 2, 4];
 
 export interface CameraScanner {
   videoRef: React.RefObject<HTMLVideoElement>;
   state: ScannerState;
   error: string | null;
+  /** Подсказка по последней неудачной попытке чтения. */
+  hint: string | null;
   torchAvailable: boolean;
   torchOn: boolean;
+  zoom: number;
+  zoomAvailable: boolean;
   start: () => Promise<void>;
   stop: () => void;
   toggleTorch: () => void;
+  setZoom: (zoom: number) => void;
 }
 
-/** Сканирование камерой: кадр до 720 px, чтение не чаще раза в 140 мс — иначе телефон не успевает. */
-export function useCameraScanner(onDetected: (result: ReadResult) => void): CameraScanner {
+/**
+ * Сканирование камерой: кадр почти в полном разрешении, чтение несколькими
+ * вариантами бинаризации, усреднение соседних кадров против шума.
+ */
+export function useCameraScanner(
+  onDetected: (result: ReadResult) => void,
+  onHint?: (hint: string | null) => void,
+): CameraScanner {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const timerRef = useRef<number | null>(null);
@@ -28,11 +46,27 @@ export function useCameraScanner(onDetected: (result: ReadResult) => void): Came
   const lastRunRef = useRef(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const trackRef = useRef<MediaStreamTrack | null>(null);
+  const frameCounterRef = useRef(0);
+  const previousFrameRef = useRef<ImageData | null>(null);
+  const hintRef = useRef<string | null>(null);
 
   const [state, setState] = useState<ScannerState>('idle');
   const [error, setError] = useState<string | null>(null);
+  const [hint, setHint] = useState<string | null>(null);
   const [torchAvailable, setTorchAvailable] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
+  const [zoom, setZoomState] = useState(1);
+  const [zoomAvailable, setZoomAvailable] = useState(false);
+
+  const publishHint = useCallback(
+    (text: string | null) => {
+      if (hintRef.current === text) return;
+      hintRef.current = text;
+      setHint(text);
+      onHint?.(text);
+    },
+    [onHint],
+  );
 
   const stop = useCallback(() => {
     if (timerRef.current !== null) {
@@ -42,14 +76,54 @@ export function useCameraScanner(onDetected: (result: ReadResult) => void): Came
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     trackRef.current = null;
+    previousFrameRef.current = null;
     setState('idle');
     setTorchOn(false);
   }, []);
 
-  const loop = useCallback(async () => {
+  /** Кадр из видео, уменьшенный до maxSide по большей стороне. */
+  const grabFrame = useCallback((maxSide: number): ImageData | null => {
     const video = videoRef.current;
-    if (!video || !streamRef.current) return;
+    if (!video) return null;
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (!vw || !vh) return null;
 
+    const scale = Math.min(1, maxSide / Math.max(vw, vh));
+    const w = Math.max(1, Math.round(vw * scale));
+    const h = Math.max(1, Math.round(vh * scale));
+    if (!canvasRef.current) canvasRef.current = document.createElement('canvas');
+    const canvas = canvasRef.current;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, w, h);
+    return ctx.getImageData(0, 0, w, h);
+  }, []);
+
+  /** Попытки чтения одного кадра: от простого к сложному. */
+  const tryRead = useCallback(async (frame: ImageData): Promise<ReadResult | null> => {
+    const attempts = [
+      { binarizer: 'LocalAverage' as const },
+      { binarizer: 'LocalAverage' as const, tryDenoise: true },
+      { binarizer: 'GlobalHistogram' as const },
+      { binarizer: 'FixedThreshold' as const },
+    ];
+    let failure: ReadResult | null = null;
+    for (const attempt of attempts) {
+      const results = await readDataMatrix(frame, { ...attempt, returnErrors: true });
+      const decoded = results.find(isDecoded);
+      if (decoded) return decoded;
+      failure = results.find((r) => r.error) ?? failure;
+    }
+    if (failure) publishHint(decodeErrorHint(failure));
+    return null;
+  }, [publishHint]);
+
+  const loop = useCallback(async () => {
     if (busyRef.current) {
       timerRef.current = window.setTimeout(() => void loop(), MIN_INTERVAL_MS);
       return;
@@ -64,33 +138,55 @@ export function useCameraScanner(onDetected: (result: ReadResult) => void): Came
     busyRef.current = true;
 
     try {
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
-      if (vw && vh) {
-        const scale = Math.min(1, MAX_SIDE / Math.max(vw, vh));
-        const w = Math.round(vw * scale);
-        const h = Math.round(vh * scale);
-        if (!canvasRef.current) canvasRef.current = document.createElement('canvas');
-        const canvas = canvasRef.current;
-        if (canvas.width !== w || canvas.height !== h) {
-          canvas.width = w;
-          canvas.height = h;
+      frameCounterRef.current += 1;
+      const frame = grabFrame(FAST_SIDE);
+
+      if (frame) {
+        // Усреднение с предыдущим кадром убирает зерно и дрожание.
+        const previous = previousFrameRef.current;
+        const merged =
+          previous && previous.width === frame.width && previous.height === frame.height
+            ? averageFrames([previous, frame])
+            : frame;
+        previousFrameRef.current = frame;
+
+        const found = await tryRead(merged);
+        if (found) {
+          onDetected(found);
+          publishHint(null);
+          stop();
+          return;
         }
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (ctx) {
-          ctx.drawImage(video, 0, 0, w, h);
-          const imageData = ctx.getImageData(0, 0, w, h);
-          const results = await readDataMatrix(imageData);
-          const found = results.find(isDecoded);
-          if (found) {
-            onDetected(found);
-            stop();
-            return;
+
+        // Усиленный проход: полное разрешение + предобработка, но не каждый кадр.
+        if (frameCounterRef.current % STRONG_EVERY === 0) {
+          const full = grabFrame(FULL_SIDE);
+          if (full) {
+            const strong = await tryRead(full);
+            if (strong) {
+              onDetected(strong);
+              publishHint(null);
+              stop();
+              return;
+            }
+            for (const variant of enhanceVariants(full)) {
+              const variantResults = await readDataMatrix(variant.imageData, {
+                binarizer: 'LocalAverage',
+                returnErrors: true,
+              });
+              const decoded = variantResults.find(isDecoded);
+              if (decoded) {
+                onDetected(decoded);
+                publishHint(null);
+                stop();
+                return;
+              }
+            }
           }
         }
       }
     } catch (e) {
-      // Ошибка разбора кадра не должна ронять сканер — просто пробуем следующий кадр.
+      // Ошибка разбора кадра не должна ронять сканер — пробуем следующий кадр.
       console.warn('кадр не прочитан:', e);
     } finally {
       busyRef.current = false;
@@ -99,7 +195,7 @@ export function useCameraScanner(onDetected: (result: ReadResult) => void): Came
     if (streamRef.current) {
       timerRef.current = window.setTimeout(() => void loop(), MIN_INTERVAL_MS);
     }
-  }, [onDetected, stop]);
+  }, [grabFrame, onDetected, publishHint, stop, tryRead]);
 
   const start = useCallback(async () => {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -113,8 +209,9 @@ export function useCameraScanner(onDetected: (result: ReadResult) => void): Came
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
-          width: { ideal: 1280 },
-          height: { ideal: 1280 },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          advanced: [{ focusMode: 'continuous' } as MediaTrackConstraintSet],
         },
         audio: false,
       });
@@ -122,8 +219,14 @@ export function useCameraScanner(onDetected: (result: ReadResult) => void): Came
       const track = stream.getVideoTracks()[0];
       trackRef.current = track ?? null;
 
-      const capabilities = track?.getCapabilities?.() as (MediaTrackCapabilities & { torch?: boolean }) | undefined;
+      const capabilities = track?.getCapabilities?.() as
+        | (MediaTrackCapabilities & { torch?: boolean; zoom?: number })
+        | undefined;
       setTorchAvailable(Boolean(capabilities?.torch));
+      setZoomAvailable(typeof capabilities?.zoom === 'number');
+      if (typeof capabilities?.zoom === 'number' && capabilities.zoom > 1) {
+        setZoomState(Math.min(capabilities.zoom, ZOOM_STEPS[ZOOM_STEPS.length - 1]));
+      }
 
       const video = videoRef.current;
       if (video) {
@@ -159,7 +262,31 @@ export function useCameraScanner(onDetected: (result: ReadResult) => void): Came
       .catch(() => setTorchOn(false));
   }, [torchOn]);
 
+  /** Приближение камеры: помогает прочитать мелкие коды. */
+  const setZoom = useCallback((value: number) => {
+    const track = trackRef.current;
+    const next = ZOOM_STEPS.includes(value) ? value : 1;
+    setZoomState(next);
+    if (!track) return;
+    track
+      .applyConstraints({ advanced: [{ zoom: next } as MediaTrackConstraintSet] } as MediaTrackConstraints)
+      .catch(() => setZoomState(1));
+  }, []);
+
   useEffect(() => () => stop(), [stop]);
 
-  return { videoRef, state, error, torchAvailable, torchOn, start, stop, toggleTorch };
+  return {
+    videoRef,
+    state,
+    error,
+    hint,
+    torchAvailable,
+    torchOn,
+    zoom,
+    zoomAvailable,
+    start,
+    stop,
+    toggleTorch,
+    setZoom,
+  };
 }

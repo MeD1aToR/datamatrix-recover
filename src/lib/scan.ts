@@ -40,6 +40,8 @@ export interface ScanOptions {
   tryDenoise?: boolean;
   textMode?: 'Plain' | 'HRI' | 'Escaped' | 'Hex';
   maxNumberOfSymbols?: number;
+  /** Возвращать и невалидные результаты (например, с ошибкой контрольной суммы). */
+  returnErrors?: boolean;
 }
 
 /** Базовая опция чтения: только Data Matrix, все ориентации, инверсия. */
@@ -53,6 +55,7 @@ export function baseReaderOptions(options: ScanOptions = {}): ReaderOptions {
     tryDenoise: options.tryDenoise ?? false,
     textMode: options.textMode ?? 'Plain',
     maxNumberOfSymbols: options.maxNumberOfSymbols ?? 1,
+    returnErrors: options.returnErrors ?? false,
   };
 }
 
@@ -85,6 +88,22 @@ export function isDecoded(result: ReadResult): boolean {
  */
 export function isGs1(result: ReadResult): boolean {
   return result.symbologyIdentifier === ']d2' || result.symbologyIdentifier === ']d8';
+}
+
+/**
+ * Подсказка по ошибке декодирования: код найден, но не прочитался.
+ * Возвращает null, если ошибки нет.
+ */
+export function decodeErrorHint(result: ReadResult): string | null {
+  if (!result.error) return null;
+  const error = result.error.toLowerCase();
+  if (error.includes('checksum')) {
+    return 'Код найден, но контрольная сумма не сошлась — смаз или плохой фокус. Поднесите ближе и держите ровно.';
+  }
+  if (error.includes('format')) {
+    return 'Код найден, но структура не читается — нужен ровный кадр без бликов и смаза.';
+  }
+  return `Код не прочитан: ${result.error}`;
 }
 
 export interface ScanAttempt {

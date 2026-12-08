@@ -236,3 +236,36 @@ export function enhanceVariants(imageData: ImageData): EnhancedVariant[] {
 
   return variants;
 }
+
+/**
+ * Усреднение нескольких кадров одинакового размера: гасит зерно и мерцание бликов.
+ * Работает и в Node: ImageData-подобный объект собирается вручную.
+ */
+export function averageFrames(frames: ImageData[]): ImageData {
+  if (!frames.length) throw new Error('нет кадров для усреднения');
+  const [first] = frames;
+  if (frames.length === 1) return first;
+
+  const out = {
+    data: new Uint8ClampedArray(first.data.length),
+    width: first.width,
+    height: first.height,
+  } as ImageData;
+  const d = out.data;
+  const n = frames.length;
+  for (let i = 0; i < d.length; i += 4) {
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    for (const frame of frames) {
+      r += frame.data[i];
+      g += frame.data[i + 1];
+      b += frame.data[i + 2];
+    }
+    d[i] = r / n;
+    d[i + 1] = g / n;
+    d[i + 2] = b / n;
+    d[i + 3] = 255;
+  }
+  return out;
+}
