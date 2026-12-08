@@ -8,6 +8,7 @@ import {
   type Gs1Element,
 } from './gs1';
 import { countryByPrefix, gtin14ToEan13, gs1Prefix, isValidGtin } from './gtin';
+import { checkContent } from './gs1Check';
 
 export interface GtinInfo {
   value: string;
@@ -48,6 +49,10 @@ export interface Analysis {
   warnings: string[];
   /** Показывать ли код как GS1 (влияет на подсветку). */
   looksLikeGs1: boolean;
+  /** Сходится ли структура содержимого (GTIN, серийный номер, крипто-хвост). */
+  structureOk: boolean;
+  /** Что в структуре не сходится. */
+  problems: string[];
 }
 
 export interface AnalyzeInput {
@@ -171,6 +176,9 @@ export function analyze(input: AnalyzeInput): Analysis {
     }
   }
 
+  // Строгая проверка структуры: без неё мусорный хвост выглядит как настоящий код.
+  const structure = checkContent(raw);
+
   return {
     raw,
     normalized,
@@ -183,6 +191,8 @@ export function analyze(input: AnalyzeInput): Analysis {
     dates,
     warnings,
     looksLikeGs1,
+    structureOk: structure.ok,
+    problems: structure.problems,
   };
 }
 

@@ -144,11 +144,12 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       // Обычное чтение не вышло — пробуем исправить ошибки по введённым значениям.
       const hintValues = hints();
       if (hintValues.gtin) {
-        const recovered = await recoverDataMatrix(imageData, hintValues);
-        if (recovered) {
-          onCode(toRecoveredCode(recovered, 'file'));
+        const outcome = await recoverDataMatrix(imageData, hintValues);
+        if (outcome.result) {
+          onCode(toRecoveredCode(outcome.result, 'file'));
           return;
         }
+        setRecoveryNote(`Восстановить не удалось: ${outcome.problems[0]}`);
       }
 
       setPhotoError(
@@ -185,13 +186,12 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         setRecoveryNote('Нет кадра: загрузите фото кода или включите камеру.');
         return;
       }
-      const recovered = await recoverDataMatrix(frame, hints());
-      if (!recovered) {
-        setRecoveryNote(
-          'Восстановить не удалось: повреждений слишком много или код на кадре не найден.',
-        );
+      const outcome = await recoverDataMatrix(frame, hints());
+      if (!outcome.result) {
+        setRecoveryNote(`Восстановить не удалось: ${outcome.problems[0]}`);
         return;
       }
+      const recovered = outcome.result;
       onCode(toRecoveredCode(recovered, fromPhoto ? 'file' : 'camera'));
       const how =
         recovered.mode === 'structure'

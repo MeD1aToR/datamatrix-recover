@@ -142,10 +142,14 @@ export function useCameraScanner(
       // ошибки сами — значения из подсказки считаются известными.
       const hints = options?.getHints?.();
       if (hints?.gtin) {
-        const recovered = await recoverDataMatrix(frame, hints);
-        if (recovered) {
-          options?.onRecovered?.(recovered);
-          return recovered;
+        const outcome = await recoverDataMatrix(frame, hints);
+        if (outcome.result) {
+          options?.onRecovered?.(outcome.result);
+          return outcome.result;
+        }
+        if (outcome.problems.length) {
+          publishHint(`Восстановить не удалось: ${outcome.problems[0]}`);
+          return null;
         }
       }
 

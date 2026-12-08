@@ -35,26 +35,41 @@ function CopyButton({ text, label = 'Копировать' }: { text: string; la
 
 export default function ParseView({ analysis, onGenerate, recovered, recovery }: ParseViewProps) {
   const elementString = formatElementString(analysis);
-  const gs1Badge = analysis.isGs1 ? (
-    <span className="badge ok">GS1 · ]d2</span>
-  ) : analysis.symbologyIdentifier ? (
-    <span className="badge warn">{analysis.symbologyIdentifier} · не GS1</span>
+  const gs1Badge = analysis.structureOk ? (
+    analysis.isGs1 ? (
+      <span className="badge ok">GS1 · ]d2</span>
+    ) : analysis.symbologyIdentifier ? (
+      <span className="badge warn">{analysis.symbologyIdentifier} · не GS1</span>
+    ) : (
+      <span className="badge info">введено вручную</span>
+    )
   ) : (
-    <span className="badge info">введено вручную</span>
+    <span className="badge warn">структура не подтверждена</span>
   );
   const recoveryNote =
     recovery === 'structure'
       ? 'Код восстановлен по структуре: известная часть подставлена по полям этикетки, ' +
-        'крипто-хвост (91)/(92) посчитан по контрольным словам ECC.'
+        'крипто-хвост (91)/(92) посчитан по контрольным словам ECC. Структура содержимого проверена.'
       : recovery === 'hints'
-        ? 'Код восстановлен по введённым значениям: GTIN подставлен как достоверный.'
-        : 'Код восстановлен исправлением ошибок.';
+        ? 'Код восстановлен по введённым значениям: GTIN подставлен как достоверный. ' +
+          'Структура содержимого проверена.'
+        : 'Код восстановлен исправлением ошибок. Структура содержимого проверена.';
 
   return (
     <>
       {recovered && (
         <div className="notice warn" style={{ marginBottom: 12 }}>
           {recoveryNote} Сверьте содержимое с этикеткой перед использованием.
+        </div>
+      )}
+      {!analysis.structureOk && analysis.problems.length > 0 && (
+        <div className="notice danger" style={{ marginBottom: 12 }}>
+          <strong>Структура содержимого не сходится — код нельзя считать достоверным.</strong>
+          <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+            {analysis.problems.map((p, i) => (
+              <li key={i}>{p}</li>
+            ))}
+          </ul>
         </div>
       )}
       <div className="card">

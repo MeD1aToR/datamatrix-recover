@@ -10,7 +10,7 @@ import {
   type ReaderOptions,
 } from 'zxing-wasm/reader';
 
-import { recoverSymbol, type RecoveryHints } from './dmRecover';
+import { recoverSymbolReport, type RecoveryHints } from './dmRecover';
 
 let prepared = false;
 
@@ -130,6 +130,14 @@ export interface RecoveredResult {
   confirmed: { gtin: boolean; sn: boolean };
 }
 
+/** Итог восстановления: код (если восстановился) и причины неудачи. */
+export interface RecoveryOutcome {
+  /** Восстановленный код; null — восстановить не удалось. */
+  result: RecoveredResult | null;
+  /** Почему не удалось (пусто — удалось). */
+  problems: string[];
+}
+
 /**
  * Восстановление кода, который zxing нашёл, но не смог прочитать:
  * снимаем матрицу по найденному положению символа и правим ошибки.
@@ -140,7 +148,7 @@ export interface RecoveredResult {
 export async function recoverDataMatrix(
   imageData: ImageData,
   hints?: RecoveryHints,
-): Promise<RecoveredResult | null> {
+): Promise<RecoveryOutcome> {
   prepareScanner();
   const binarizers: BinarizerName[] = ['LocalAverage', 'GlobalHistogram', 'FixedThreshold'];
   const frame = {
@@ -149,15 +157,34 @@ export async function recoverDataMatrix(
     height: imageData.height,
   };
 
+  const problems: string[] = [];
   for (const binarizer of binarizers) {
     const results = await readBarcodes(imageData, baseReaderOptions({ binarizer, returnErrors: true }));
     for (const result of results) {
       if (!result.position) continue;
-      const recovered = recoverSymbol(frame, result.position, hints);
-      if (recovered) return recovered;
+      const recovered = recoverSymbolReport(frame, result.position, hints);
+      if (recovered.code) {
+        return {
+          result: {
+            text: recovered.code.text,
+            gs1: recovered.code.gs1,
+            mode: recovered.code.mode,
+            errors: recovered.code.errors,
+            size: recovered.code.size,
+            confirmed: recovered.code.confirmed,
+          },
+          problems: [],
+        };
+      }
+      if (recovered.problems.length && !problems.length) problems.push(...recovered.problems);
     }
   }
-  return null;
+  return {
+    result: null,
+    problems: problems.length
+      ? problems
+      : ['Восстановить не удалось: повреждений слишком много или код на кадре не найден.'],
+  };
 }
 
 /** Попытки чтения разными бинаризаторами; на первом успешном останавливаемся. */

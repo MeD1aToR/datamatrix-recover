@@ -4,7 +4,7 @@ import { it } from 'vitest';
 
 import { decodePng } from '../../../tools/png';
 import { detectCandidates, fitCorners } from '../dmDetect';
-import { diagnoseGrid } from '../dmRecover';
+import { diagnoseGrid, recoverSymbolReport } from '../dmRecover';
 import { type Frame } from '../pixels';
 
 /**
@@ -15,6 +15,9 @@ import { type Frame } from '../pixels';
  * тест молча ничего не делает.
  */
 const SAMPLES = 'D:/_TEMP/dm-samples';
+
+/** Поля с этикетки для фото 1: GTIN и серийный номер. */
+const HINTS = { gtin: '03760001043051', sn: '22AYM17AP2P6H' };
 
 interface Case {
   name: string;
@@ -82,5 +85,22 @@ it('замер восстановления по реальным фотогра
       `RS по лучшей сетке: обычный ${diag.plainErrors === null ? 'не прошёл' : `ошибок ${diag.plainErrors}`}, ` +
         `минимум стираний ${diag.minErasures ?? '—'}, текст ${diag.text ? diag.text.slice(0, 60) : '—'}`,
     );
+
+    // Восстановление с полями этикетки: что приложение теперь сообщает.
+    if (item.realCorner && near.length) {
+      const sizes = [...new Set(near.map((c) => c.grid.size))].sort((a, b) => a - b);
+      for (const size of sizes) {
+        const base = near.find((c) => c.grid.size === size)!;
+        const fitted = fitCorners(frame, base.grid);
+        const report = recoverSymbolReport(frame, fitted.corners, HINTS);
+        if (report.code) {
+          console.log(`размер ${size}: код восстановлен (${report.code.mode}), ошибок ${report.code.errors}`);
+          continue;
+        }
+        if (report.problems.length && report.problems[0] !== 'Символ на кадре не найден.') {
+          console.log(`размер ${size}: восстановить не удалось — ${report.problems.join(' ')}`);
+        }
+      }
+    }
   }
 });

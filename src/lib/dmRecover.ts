@@ -22,8 +22,10 @@ import {
   type SymbolInfo,
 } from './dm';
 import { decodeHighLevel } from './dmDecode';
-import { scoreStructure } from './dmScore';
+import { scoreStructure, structureCells } from './dmScore';
 import { encodeHighLevel } from './dmEncode';
+import { checkContent } from './gs1Check';
+import { encodeAscii } from './gs1';
 import { otsu, pointAt, sampleAt, type Frame, type Point, type SymbolCorners } from './pixels';
 import { reedSolomonDecode, reedSolomonDecodeWithErasures } from './rs';
 
@@ -168,18 +170,6 @@ function checkHints(
   };
 }
 
-/** Дата «07-2025» -> «250707». */
-function normalizeDate(value: string): string {
-  const digits = value.replace(/\D/g, '');
-  if (digits.length === 6) return digits;
-  const match = /^(\d{2})[-/.](\d{2,4})$/.exec(value.trim());
-  if (match) {
-    const year = match[2].length === 4 ? match[2].slice(2) : match[2];
-    return `${match[1]}${year.padStart(2, '0').slice(0, 2)}`;
-  }
-  return digits;
-}
-
 /** AI с фиксированной длиной значения: после них разделитель GS не нужен. */
 const FIXED_LENGTH_AI = new Set(['00', '01', '02', '11', '13', '15', '17', '20', '30', '37']);
 
@@ -217,10 +207,8 @@ function prefixVariants(hints: RecoveryHints): PrefixVariant[] {
 
   const optional: { ai: string; value: string }[] = [];
   if (hints.series?.trim()) optional.push({ ai: '10', value: hints.series.trim() });
-  const made = hints.dateMade ? normalizeDate(hints.dateMade) : '';
-  if (made.length === 6) optional.push({ ai: '11', value: made });
-  const exp = hints.dateExp ? normalizeDate(hints.dateExp) : '';
-  if (exp.length === 6) optional.push({ ai: '15', value: exp });
+  // Даты с этикетки в код не подставляются: в коде их может не быть, а день
+  // на этикетке всё равно неизвестен. Даты — только сверка (см. gs1Check).
 
   const variants: PrefixVariant[] = [];
   const seen = new Set<string>();
@@ -305,19 +293,19 @@ function looksValid(text: string): boolean {
 }
 
 /**
- * Годится ли результат: обычное чтение всегда годится, а восстановленное
- * — только если текст похож на настоящий и (если задан) содержит GTIN.
+ * Проблемы содержимого восстановленного кода (пусто — всё сходится).
+ * Используется и для отчёта пользователю: почему код не принят.
  */
-function accepts(
-  text: string,
-  mode: RecoveredCode['mode'],
-  hints?: RecoveryHints,
-): boolean {
-  if (mode === 'decoded') return true;
-  if (!looksValid(text) || text.length < 4) return false;
-  const confirmed = checkHints(text, hints);
-  if (hints?.gtin && hints.gtin.replace(/\D/g, '').length >= 8) return confirmed.gtin;
-  return true;
+function contentProblems(text: string, hints?: RecoveryHints): string[] {
+  if (!looksValid(text) || text.length < 4) {
+    return ['Содержимое кода нечитаемо: есть непечатные символы.'];
+  }
+  return checkContent(text, {
+    gtin: hints?.gtin,
+    sn: hints?.sn,
+    dateMade: hints?.dateMade,
+    dateExp: hints?.dateExp,
+  }).problems;
 }
 /** Вариант сетки: размер, сдвиг и качество совпадения со структурой. */
 interface GridCandidate {
@@ -402,6 +390,95 @@ function wordModulesOf(si: SymbolInfo): [number, number][][] {
     wordModulesCache.set(key, value);
   }
   return value;
+}
+
+/**
+ * Кодовые слова известной части кода — по ним калибруется сетка.
+ * Варианты отличаются составом и порядком полей: код на фото может
+ * содержать (10) до или после (21).
+ */
+function knownPrefixVariants(hints: RecoveryHints): number[][] {
+  const gtin = hints.gtin?.replace(/\D/g, '') ?? '';
+  if (gtin.length < 8) return [];
+  const sn = hints.sn?.trim() ?? '';
+  const series = hints.series?.trim() ?? '';
+  const texts: string[] = [`01${gtin}`];
+  if (sn.length >= 2) texts.push(`01${gtin}21${sn}`);
+  if (series) texts.push(`01${gtin}10${series}`);
+  if (series && sn.length >= 2) texts.push(`01${gtin}10${series}21${sn}`);
+  const out: number[][] = [];
+  for (const text of texts) {
+    const bytes = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i += 1) bytes[i] = text.charCodeAt(i);
+    out.push(encodeAscii(bytes, { fnc1First: true }));
+  }
+  return out;
+}
+
+/**
+ * Подбирает сдвиг сетки по известным битам кода: та часть, которую мы знаем
+ * наверняка (GTIN и серийный номер), должна читаться верно.
+ * Возвращает null, если ни один вариант не похож на правду.
+ */
+function calibrateByKnown(
+  frame: Frame,
+  corners: SymbolCorners,
+  size: number,
+  hints: RecoveryHints,
+): { du: number; dv: number } | null {
+  const si = bySize(size);
+  const modules = wordModulesOf(si);
+  const win = windowRadius(corners, size);
+  const structure = structureCells(si);
+
+  let best: { du: number; dv: number; bad: number; known: number } | null = null;
+
+  for (const prefix of knownPrefixVariants(hints)) {
+    const known: { row: number; col: number; bit: number }[] = [];
+    for (let w = 0; w < prefix.length; w += 1) {
+      const group = modules[w];
+      if (!group) break;
+      for (let bit = 0; bit < 8; bit += 1) {
+        const [row, col] = group[bit];
+        known.push({ row, col, bit: (prefix[w] >> (7 - bit)) & 1 });
+      }
+    }
+    if (known.length < 32) continue;
+
+    for (let du = -0.5; du <= 0.5001; du += 0.05) {
+      for (let dv = -0.5; dv <= 0.5001; dv += 0.05) {
+        // Порог — по структурным модулям: они известны и разбросаны по периметру.
+        let darkSum = 0;
+        let darkCount = 0;
+        let lightSum = 0;
+        let lightCount = 0;
+        for (const cell of structure) {
+          const value = cellValue(frame, corners, size, cell.row, cell.col, du, dv, win);
+          if (cell.dark) {
+            darkSum += value;
+            darkCount += 1;
+          } else {
+            lightSum += value;
+            lightCount += 1;
+          }
+        }
+        if (!darkCount || !lightCount) continue;
+        const threshold = (darkSum / darkCount + lightSum / lightCount) / 2;
+
+        let bad = 0;
+        for (const k of known) {
+          const value = cellValue(frame, corners, size, k.row, k.col, du, dv, win);
+          if ((value < threshold ? 1 : 0) !== k.bit) bad += 1;
+        }
+        if (!best || bad < best.bad) best = { du, dv, bad, known: known.length };
+      }
+    }
+  }
+
+  // Если известные биты не сходятся — значит, гипотеза о составе кода неверна,
+  // и сдвиг по ним только навредит.
+  if (!best || best.bad > best.known * 0.25) return null;
+  return { du: best.du, dv: best.dv };
 }
 
 /**
@@ -524,7 +601,8 @@ function recoverByStructure(
   si: SymbolInfo,
   size: number,
   hints: RecoveryHints,
-): RecoveredCode | null {
+): { code: RecoveredCode | null; problems: string[] } {
+  const problems: string[] = [];
   for (const variant of prefixVariants(hints)) {
     const match = matchPrefix(codewords, variant.codewords);
     if (match.ratio < 0.4) continue;
@@ -563,18 +641,25 @@ function recoverByStructure(
       if (!decoded) continue;
       // Известная часть должна стоять в тексте — иначе это не наш вариант.
       if (!decoded.text.includes(variant.text)) continue;
-      if (!accepts(decoded.text, 'structure', hints)) continue;
+      const found = contentProblems(decoded.text, hints);
+      if (found.length) {
+        if (!problems.length) problems.push(...found);
+        continue;
+      }
       return {
-        text: decoded.text,
-        gs1: decoded.gs1,
-        errors: fixed.errors,
-        size,
-        mode: 'structure',
-        confirmed: checkHints(decoded.text, hints),
+        code: {
+          text: decoded.text,
+          gs1: decoded.gs1,
+          errors: fixed.errors,
+          size,
+          mode: 'structure',
+          confirmed: checkHints(decoded.text, hints),
+        },
+        problems: [],
       };
     }
   }
-  return null;
+  return { code: null, problems };
 }
 
 /**
@@ -587,23 +672,27 @@ function readMatrixWithHints(
   values: Float64Array,
   hints?: RecoveryHints,
   stage: 'plain' | 'structure' | 'hints' | 'erasures' = 'plain',
-): RecoveredCode | null {
+): { code: RecoveredCode | null; problems: string[] } {
   const si = bySize(size);
   const codewords = codewordsFromBitMatrix(matrix, si);
+  const problems: string[] = [];
 
   if (stage === 'plain') {
     const plain = decodeMatrix(matrix, size);
-    if (!plain) return null;
+    if (!plain) return { code: null, problems };
     return {
-      ...plain,
-      size,
-      mode: 'decoded',
-      confirmed: checkHints(plain.text, hints),
+      code: {
+        ...plain,
+        size,
+        mode: 'decoded',
+        confirmed: checkHints(plain.text, hints),
+      },
+      problems: [],
     };
   }
 
   if (stage === 'structure') {
-    if (!hints?.gtin) return null;
+    if (!hints?.gtin) return { code: null, problems };
     return recoverByStructure(codewords, si, size, hints);
   }
 
@@ -612,7 +701,7 @@ function readMatrixWithHints(
   // Подсказка: слова GTIN известны точно — подставляем их и защищаем от правок.
   // Пробуем раньше стираний: с подсказкой результат строго проверяется.
   if (stage === 'hints') {
-    if (!hints?.gtin) return null;
+    if (!hints?.gtin) return { code: null, problems };
     const variants = gtinVariants(hints.gtin);
     for (const variant of variants) {
       for (let pos = 0; pos + variant.length <= si.dataCapacity; pos += 1) {
@@ -626,19 +715,26 @@ function readMatrixWithHints(
           if (!fixed) continue;
           const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
           if (!decoded) continue;
-          if (!accepts(decoded.text, 'hints', hints)) continue;
+          const found = contentProblems(decoded.text, hints);
+          if (found.length) {
+            if (!problems.length) problems.push(...found);
+            continue;
+          }
           return {
-            text: decoded.text,
-            gs1: decoded.gs1,
-            errors: fixed.errors,
-            size,
-            mode: 'hints',
-            confirmed: checkHints(decoded.text, hints),
+            code: {
+              text: decoded.text,
+              gs1: decoded.gs1,
+              errors: fixed.errors,
+              size,
+              mode: 'hints',
+              confirmed: checkHints(decoded.text, hints),
+            },
+            problems: [],
           };
         }
       }
     }
-    return null;
+    return { code: null, problems };
   }
 
   // Стирания: чем больше слов помечаем, тем больше ошибок RS осилит.
@@ -647,18 +743,33 @@ function readMatrixWithHints(
     if (!fixed) continue;
     const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
     if (!decoded) continue;
-    if (!accepts(decoded.text, 'erasures', hints)) continue;
+    const found = contentProblems(decoded.text, hints);
+    if (found.length) {
+      if (!problems.length) problems.push(...found);
+      continue;
+    }
     return {
-      text: decoded.text,
-      gs1: decoded.gs1,
-      errors: fixed.errors,
-      size,
-      mode: 'erasures',
-      confirmed: checkHints(decoded.text, hints),
+      code: {
+        text: decoded.text,
+        gs1: decoded.gs1,
+        errors: fixed.errors,
+        size,
+        mode: 'erasures',
+        confirmed: checkHints(decoded.text, hints),
+      },
+      problems: [],
     };
   }
 
-  return null;
+  return { code: null, problems };
+}
+
+/** Итог восстановления: код (если восстановился) и причины неудачи. */
+export interface RecoveryReport {
+  /** Восстановленный код; null — восстановить не удалось. */
+  code: RecoveredCode | null;
+  /** Почему не удалось (пусто — удалось). */
+  problems: string[];
 }
 
 /**
@@ -671,51 +782,87 @@ export function recoverSymbol(
   corners: SymbolCorners,
   hints?: RecoveryHints,
 ): RecoveredCode | null {
+  return recoverSymbolReport(frame, corners, hints).code;
+}
+
+/**
+ * То же, но с объяснением: если код не принят, возвращается, что с ним
+ * не так (пустой крипто-хвост, неверная контрольная цифра и тому подобное).
+ */
+export function recoverSymbolReport(
+  frame: Frame,
+  corners: SymbolCorners,
+  hints?: RecoveryHints,
+): RecoveryReport {
   const candidates = collectCandidates(frame, corners);
-  if (!candidates.length) return null;
+  if (!candidates.length) {
+    return { code: null, problems: ['Символ на кадре не найден.'] };
+  }
+
+  /** Калибровка сдвига по известным полям — один раз на размер символа. */
+  const calibration = new Map<number, { du: number; dv: number } | null>();
+  const problems: string[] = [];
 
   /** Пробует один способ восстановления по списку сеток. */
   const tryStage = (
     stage: 'plain' | 'structure' | 'hints' | 'erasures',
     list: GridCandidate[],
-  ): RecoveredCode | null => {
+  ): { code: RecoveredCode | null; problems: string[] } => {
     for (const candidate of list) {
+      let du = candidate.du;
+      let dv = candidate.dv;
+      if ((stage === 'structure' || stage === 'hints') && hints?.gtin) {
+        if (!calibration.has(candidate.size)) {
+          calibration.set(candidate.size, calibrateByKnown(frame, corners, candidate.size, hints));
+        }
+        const shifted = calibration.get(candidate.size);
+        if (shifted) {
+          du = shifted.du;
+          dv = shifted.dv;
+        }
+      }
       const values = sampleGrid(
         frame,
         corners,
         candidate.size,
-        candidate.du,
-        candidate.dv,
+        du,
+        dv,
         windowRadius(corners, candidate.size),
       );
       const matrix = matrixFromValues(values, candidate.size);
-      const decoded = readMatrixWithHints(matrix, candidate.size, values, hints, stage);
-      if (decoded) return decoded;
+      const result = readMatrixWithHints(matrix, candidate.size, values, hints, stage);
+      if (result.code) return result;
+      if (result.problems.length && !problems.length) problems.push(...result.problems);
     }
-    return null;
+    return { code: null, problems };
   };
 
   // 1. Обычное чтение — по всем найденным сеткам.
   const plain = tryStage('plain', candidates.slice(0, MAX_CANDIDATES));
-  if (plain) return plain;
+  if (plain.code) return plain;
 
   // 2. Структурное восстановление — по лучшим сеткам: перебор длин дорогой.
   if (hints?.gtin) {
     const structure = tryStage('structure', candidates.slice(0, 3));
-    if (structure) return structure;
+    if (structure.code) return structure;
   }
 
   // 3. Подстановка введённого GTIN.
   if (hints?.gtin) {
     const byHints = tryStage('hints', candidates.slice(0, 3));
-    if (byHints) return byHints;
+    if (byHints.code) return byHints;
   }
 
   // 4. Стирания подозрительных слов.
   const byErasures = tryStage('erasures', candidates.slice(0, MAX_CANDIDATES));
-  if (byErasures) return byErasures;
+  if (byErasures.code) return byErasures;
 
-  return null;
+  return {
+    code: null,
+    problems: problems.length
+      ? problems
+      : ['Восстановить не удалось: повреждений слишком много или код на кадре не найден.'],
+  };
 }
 
 /** Диагностика одной сетки: сколько слов нужно стереть, чтобы прошёл RS. */

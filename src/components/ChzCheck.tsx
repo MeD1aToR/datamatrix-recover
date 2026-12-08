@@ -30,6 +30,8 @@ export default function ChzCheck({ code }: ChzCheckProps) {
 
   const ok = result?.status === 'ok' && result.codeFounded;
   const notFound = result?.status === 'not_found';
+  // Система маркировки отвечает служебным исключением, если код не разобрался.
+  const broken = notFound && /exception|error|не разобр/i.test(result?.message ?? '');
 
   return (
     <div className="card">
@@ -63,10 +65,20 @@ export default function ChzCheck({ code }: ChzCheckProps) {
                 {result.producerName ? ` Изготовитель: ${result.producerName}.` : ''}
               </>
             ) : notFound ? (
-              <>
-                Система маркировки не нашла этот код
-                {result.message ? `: ${result.message}` : '.'}
-              </>
+              broken ? (
+                <>
+                  Система маркировки не смогла разобрать код — содержимое повреждено или собрано
+                  неверно. Такой код проверку не проходит.
+                  <div className="ai-sub" style={{ marginTop: 4, wordBreak: 'break-all' }}>
+                    Ответ системы: {result.message}
+                  </div>
+                </>
+              ) : (
+                <>
+                  Система маркировки не нашла этот код
+                  {result.message ? `: ${result.message}` : '.'}
+                </>
+              )
             ) : (
               <>Статус в системе маркировки: {result.status}.</>
             )}
