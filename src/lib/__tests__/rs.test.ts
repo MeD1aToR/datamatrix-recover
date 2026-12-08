@@ -63,6 +63,21 @@ describe('Исправление ошибок Reed-Solomon', () => {
     expect(res?.codewords).toEqual(stream);
   });
 
+  it('восстанавливает ровно 42 стёртых слова — по числу контрольных', () => {
+    // Стираний может быть ровно столько, сколько контрольных слов:
+    // условие 2·ошибок + стираний ≤ nsym при нуле ошибок даёт стираний ≤ 42.
+    const count = si.rsBlockError;
+    const res = reedSolomonDecodeWithErasures(damage(count), si, damagedIndexes(count));
+    expect(res).not.toBeNull();
+    expect(res?.codewords).toEqual(stream);
+  });
+
+  it('не справляется, когда стёртых слов больше, чем контрольных', () => {
+    const count = si.rsBlockError + 1;
+    const res = reedSolomonDecodeWithErasures(damage(count), si, damagedIndexes(count));
+    expect(res).toBeNull();
+  });
+
   it('с неверной подсказкой о стираниях результат может остаться верным', () => {
     const wrong = [0, 1, 2, 3, 4, 5, 6, 7];
     const res = reedSolomonDecodeWithErasures(damage(12), si, wrong);

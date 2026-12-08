@@ -168,7 +168,9 @@ function decodeBlockErasures(
   protectedPositions: number[] = [],
 ): { words: number[]; errors: number } | null {
   const n = received.length;
-  if (erased.length >= nsym) return null;
+  // Стираний может быть ровно nsym: тогда ошибок быть не может (2·0 + nsym ≤ nsym),
+  // и величины восстанавливаются напрямую по локатору стираний.
+  if (erased.length > nsym) return null;
 
   // Стирания считаем нулями: величина ошибки в них равна истинному значению.
   const words = [...received];
@@ -182,9 +184,9 @@ function decodeBlockErasures(
   // Синдромы Форни: (S · Λ_e) mod x^nsym, дальше берём коэффициенты со степени E.
   const forney = polyMulMod(synd, lambdaE, nsym);
   const reduced = forney.slice(erased.length, nsym);
-  if (reduced.length === 0) return null;
-
-  const lambdaErr = berlekampMassey(reduced);
+  // Стираний ровно столько, сколько контрольных слов: дополнительных ошибок
+  // быть не может, локатор состоит только из локатора стираний.
+  const lambdaErr = reduced.length === 0 ? [1] : berlekampMassey(reduced);
   const lambda = polyMul(lambdaErr, lambdaE);
   // Оценочная функция строится по полному локатору (ошибки + стирания),
   // иначе величины в стёртых позициях получаются неверными.
