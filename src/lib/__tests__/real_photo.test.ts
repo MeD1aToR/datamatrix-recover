@@ -6,7 +6,7 @@ import { decodePng } from '../../../tools/png';
 import { detectCandidates, fitCorners } from '../dmDetect';
 import { buildSymbol, bySize } from '../dm';
 import { encodeAscii, GS } from '../gs1';
-import { diagnoseGrid, readMatrix, recoverSymbolReport } from '../dmRecover';
+import { diagnoseGrid, readMatrix, recoverFromDetector, recoverSymbolReport } from '../dmRecover';
 import { type Frame } from '../pixels';
 
 /**
@@ -37,7 +37,11 @@ interface Case {
 const CASES: Case[] = [
   { name: 'фото 1 (грязь, 3.9 px/модуль)', file: `${SAMPLES}/user_full.png`, realCorner: { x: 632, y: 585 } },
   { name: 'фото 2 (поворот и перспектива, 7 px/модуль)', file: `${SAMPLES}/user2_full.png` },
+  { name: 'фото 3 (сбоку, грязь, 3.9 px/модуль)', file: `${SAMPLES}/user3_gray.png` },
 ];
+
+/** Фото 3 — тот же товар, снятый сбоку: zxing символ не находит вовсе. */
+const PHOTO_3 = `${SAMPLES}/user3_gray.png`;
 
 function loadFrame(path: string): Frame {
   const png = decodePng(readFileSync(path));
@@ -153,4 +157,19 @@ it('фото 1: восстановленный код пересобираетс
     }
   }
   console.log(`фото 1: расхождений пересборки с фото ${diff} из 1296`);
+});
+
+it('фото 3: код восстанавливается поиском по гипотезам детектора', () => {
+  if (!existsSync(PHOTO_3)) return;
+  const frame = loadFrame(PHOTO_3);
+  const started = Date.now();
+  const report = recoverFromDetector(frame, HINTS);
+  expect(report.code, `фото 3: ${report.problems.join(' ')}`).not.toBeNull();
+  console.log(
+    `фото 3: восстановлено за ${Date.now() - started} мс (${report.code!.mode}, ошибок ${report.code!.errors})`,
+  );
+  // Тот же товар, что на фото 1: код и крипто-хвост совпадают.
+  expect(report.code!.text).toBe(EXPECTED_PHOTO_1);
+  expect(report.code!.confirmed.gtin).toBe(true);
+  expect(report.code!.confirmed.sn).toBe(true);
 });

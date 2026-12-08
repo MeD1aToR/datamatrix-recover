@@ -15,7 +15,7 @@
 
 import { bySize, symbolWidth, type SymbolInfo } from './dm';
 import { scoreCells, structureCells } from './dmScore';
-import { binarize, luma, project, type Frame, type Point, type SymbolCorners } from './pixels';
+import { binarize, luma, project, type Binary, type Frame, type Point, type SymbolCorners } from './pixels';
 
 /** Квадратные размеры символов Data Matrix ECC200. */
 const SIZES = [10, 12, 14, 16, 18, 20, 22, 24, 26, 32, 36, 40, 44, 48, 52];
@@ -247,6 +247,9 @@ function lumaPlane(frame: Frame): Float32Array {
   return out;
 }
 
+/** Буфер под яркости ячеек структуры: переиспользуется, чтобы не мусорить в куче. */
+const scoreBuffer = new Float64Array(1024);
+
 /** Оценка углов по структуре символа (0..1). */
 function scoreOf(
   plane: Float32Array,
@@ -259,7 +262,7 @@ function scoreOf(
   const cells = structureCells(si);
   const win = Math.max(1, Math.round(modulePx * 0.22));
   const project_ = project(corners);
-  const values = new Array<number>(cells.length);
+  const values = scoreBuffer;
   for (let i = 0; i < cells.length; i += 1) {
     const cell = cells[i];
     const [x, y] = project_((cell.col + 0.5) / n, (cell.row + 0.5) / n);
@@ -393,7 +396,9 @@ export function fitCorners(frame: Frame, grid: Grid): Grid {
   const plane = lumaPlane(frame);
   const module = sideLength(grid.corners) / grid.size;
   let corners = grid.corners;
-  let score = grid.score;
+  // Оценку считаем заново: сетка могла прийти из быстрой подгонки,
+  // где мерили по бинарному образу, — метрики должны быть одни.
+  let score = scoreOf(plane, frame, corners, si, module);
 
   // 1. Ищем нижний правый угол: верхний левый и нижний левый уже найдены.
   const bl = corners.bottomLeft;
@@ -450,6 +455,201 @@ export function fitCorners(frame: Frame, grid: Grid): Grid {
   }
 
   return { corners, size: grid.size, score };
+}
+
+/**
+ * Оценка углов по бинарному образу кадра.
+ * Выборка — один пиксель в центре модуля, проекция билинейная (без гомографии).
+ * Грубая оценка: нужна скорость, а не точность.
+ */
+function scoreOfFast(
+  dark: Uint8Array,
+  w: number,
+  h: number,
+  corners: SymbolCorners,
+  si: SymbolInfo,
+): number {
+  const n = symbolWidth(si);
+  const cells = structureCells(si);
+  const tl = corners.topLeft;
+  const tr = corners.topRight;
+  const bl = corners.bottomLeft;
+  const br = corners.bottomRight;
+  const values = scoreBuffer;
+  for (let i = 0; i < cells.length; i += 1) {
+    const cell = cells[i];
+    const u = (cell.col + 0.5) / n;
+    const v = (cell.row + 0.5) / n;
+    const x =
+      (1 - u) * (1 - v) * tl.x + u * (1 - v) * tr.x + u * v * br.x + (1 - u) * v * bl.x;
+    const y =
+      (1 - u) * (1 - v) * tl.y + u * (1 - v) * tr.y + u * v * br.y + (1 - u) * v * bl.y;
+    const px = Math.round(x);
+    const py = Math.round(y);
+    values[i] = px < 0 || py < 0 || px >= w || py >= h ? 255 : dark[py * w + px] ? 0 : 255;
+  }
+  return scoreCells(values, cells);
+}
+
+/** Шаг крупного поиска углов при быстрой подгонке. */
+const FIT_STEP_FAST = 8;
+
+/**
+ * Быстрая подгонка углов под перспективу: крупная сетка + бинарная оценка.
+ * Нужна, чтобы перебрать сотни гипотез детектора за секунду, а не за минуты.
+ * Точный результат даёт fitCorners — его результат используется как есть.
+ *
+ * binary — бинарный образ кадра; если не передан, считается здесь
+ * (считать его на каждый кандидат слишком дорого).
+ */
+export function fitCornersFast(frame: Frame, grid: Grid, binary?: Binary): Grid {
+  const { dark, width, height } = binary ?? binarize(frame);
+  const si = bySize(grid.size);
+  let corners = grid.corners;
+  let score = scoreOfFast(dark, width, height, corners, si);
+
+  const better = (trial: SymbolCorners): boolean => {
+    const trialScore = scoreOfFast(dark, width, height, trial, si);
+    if (trialScore <= score) return false;
+    score = trialScore;
+    corners = trial;
+    return true;
+  };
+
+  // 1. Нижний правый угол.
+  for (const candidate of around(corners.bottomRight, FIT_RANGE, FIT_STEP_FAST)) {
+    const trial: SymbolCorners = {
+      topLeft: corners.topLeft,
+      bottomLeft: corners.bottomLeft,
+      bottomRight: candidate,
+      topRight: {
+        x: corners.topLeft.x + (candidate.x - corners.bottomLeft.x),
+        y: corners.topLeft.y + (candidate.y - corners.bottomLeft.y),
+      },
+    };
+    better(trial);
+  }
+
+  // 2. Верхний правый угол.
+  for (const candidate of around(corners.topRight, FIT_RANGE, FIT_STEP_FAST)) {
+    better({ ...corners, topRight: candidate });
+  }
+
+  // 3. Локальная доводка всех четырёх углов.
+  for (const key of ['topLeft', 'topRight', 'bottomLeft', 'bottomRight'] as const) {
+    for (let dy = -3; dy <= 3; dy += 1) {
+      for (let dx = -3; dx <= 3; dx += 1) {
+        const current = corners[key];
+        better({ ...corners, [key]: { x: current.x + dx, y: current.y + dy } });
+      }
+    }
+  }
+
+  return { corners, size: grid.size, score };
+}
+
+/** Кандидат с подогнанными углами. */
+export interface FittedCandidate {
+  corners: SymbolCorners;
+  size: number;
+  score: number;
+  /** Размер модуля в пикселях. */
+  modulePx: number;
+}
+
+/**
+ * Приоритет размеров символа: 36x36 — основной для МДЛП «Честного знака».
+ * Остальные размеры проверяются следом, если основной не подошёл.
+ */
+export const SIZE_PRIORITY = [36, 32, 44, 26, 40, 24, 48, 20, 52, 22, 18, 16, 14, 12, 10];
+
+/** Символ целиком помещается в кадр (с допуском в пару пикселей). */
+function insideFrame(corners: SymbolCorners, frame: Frame): boolean {
+  const pad = 4;
+  return (
+    corners.topLeft.x > -pad &&
+    corners.topLeft.y > -pad &&
+    corners.bottomRight.x < frame.width + pad &&
+    corners.bottomRight.y < frame.height + pad
+  );
+}
+
+export interface SizeCandidatesOptions {
+  /** Бюджет времени на один размер символа, мс. */
+  budgetMs?: number;
+  /** Допуск квадратности finder-краёв (0..1). */
+  squareness?: number;
+  /** Допустимый размер модуля, px. */
+  moduleRange?: [number, number];
+}
+
+/**
+ * Кандидаты символа с подогнанными углами, по размерам символа.
+ *
+ * Сырой счёт детектора обманчив: на замазанном коде настоящий символ
+ * оценивается хуже случайных сеток. Поэтому углы доводятся по структуре
+ * (finder и timing-паттерны) — после подгонки настоящий символ выходит
+ * на первое место.
+ *
+ * Размеры перебираются в заданном порядке: сначала 36x36 (основной для
+ * МДЛП «Честного знака»), остальные — только если нужный не нашёлся.
+ * Перебор ленивый: размер считается только когда до него дошла очередь.
+ */
+export function* detectCandidatesBySize(
+  frame: Frame,
+  sizes: number[],
+  options: SizeCandidatesOptions = {},
+): Generator<[number, FittedCandidate[]]> {
+  const { budgetMs = 1200, squareness = 0.15, moduleRange = [2, 12] } = options;
+  const all = detectCandidates(frame, Number.MAX_SAFE_INTEGER);
+  const binary = binarize(frame);
+  const raw = new Map<number, SymbolCandidate[]>();
+  for (const candidate of all) {
+    const list = raw.get(candidate.grid.size);
+    if (list) list.push(candidate);
+    else raw.set(candidate.grid.size, [candidate]);
+  }
+
+  for (const size of sizes) {
+    const list = raw.get(size);
+    if (!list) continue;
+    const started = Date.now();
+    const fitted: FittedCandidate[] = [];
+    for (const candidate of list) {
+      if (Date.now() - started > budgetMs) break;
+      if (!insideFrame(candidate.grid.corners, frame)) continue;
+      const shape = shapeOf(candidate.grid.corners);
+      // Символ квадратный: края finder-шаблона должны быть одной длины.
+      if (shape.square > squareness) continue;
+      if (shape.module < moduleRange[0] || shape.module > moduleRange[1]) continue;
+      const fast = fitCornersFast(frame, candidate.grid, binary);
+      fitted.push({
+        corners: fast.corners,
+        size,
+        score: fast.score,
+        modulePx: sideLength(fast.corners) / size,
+      });
+    }
+    fitted.sort((a, b) => b.score - a.score);
+    if (fitted.length) yield [size, fitted];
+  }
+}
+
+/** Форма символа по углам: длина краёв finder-шаблона и размер модуля. */
+function shapeOf(corners: SymbolCorners): { square: number; module: number } {
+  const h = Math.hypot(
+    corners.topLeft.x - corners.bottomLeft.x,
+    corners.topLeft.y - corners.bottomLeft.y,
+  );
+  const v = Math.hypot(
+    corners.bottomLeft.x - corners.bottomRight.x,
+    corners.bottomLeft.y - corners.bottomRight.y,
+  );
+  const longest = Math.max(h, v);
+  return {
+    square: longest ? Math.abs(h - v) / longest : 1,
+    module: longest / 36,
+  };
 }
 
 /** Точки вокруг заданной: сетка с шагом. */

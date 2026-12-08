@@ -41,7 +41,7 @@ export function structureCells(si: SymbolInfo): StructureCell[] {
  * Доля совпадения снятой сетки с известной структурой символа (0..1).
  * values — яркость ячеек в порядке structureCells().
  */
-export function scoreCells(values: number[], cells: StructureCell[]): number {
+export function scoreCells(values: ArrayLike<number>, cells: StructureCell[]): number {
   if (!cells.length || values.length < cells.length) return 0;
   let darkSum = 0;
   let darkCount = 0;

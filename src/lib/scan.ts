@@ -10,7 +10,7 @@ import {
   type ReaderOptions,
 } from 'zxing-wasm/reader';
 
-import { recoverSymbolReport, type RecoveryHints } from './dmRecover';
+import { recoverFromDetector, recoverSymbolReport, type RecoveryHints } from './dmRecover';
 
 let prepared = false;
 
@@ -179,6 +179,27 @@ export async function recoverDataMatrix(
       if (recovered.problems.length && !problems.length) problems.push(...recovered.problems);
     }
   }
+
+  // zxing символ не нашёл — а восстановлению нужны углы. Ищем символ своим
+  // детектором: он находит сетку и на замазанном коде.
+  if (hints?.gtin) {
+    const found = recoverFromDetector(frame, hints);
+    if (found.code) {
+      return {
+        result: {
+          text: found.code.text,
+          gs1: found.code.gs1,
+          mode: found.code.mode,
+          errors: found.code.errors,
+          size: found.code.size,
+          confirmed: found.code.confirmed,
+        },
+        problems: [],
+      };
+    }
+    if (found.problems.length && !problems.length) problems.push(...found.problems);
+  }
+
   return {
     result: null,
     problems: problems.length

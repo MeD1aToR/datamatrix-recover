@@ -17,17 +17,19 @@ import {
   PAD,
   padCodewords,
   symbolPosition,
+  symbolHeight,
   symbolWidth,
   visitMatrix,
   type SymbolInfo,
 } from './dm';
 import { decodeHighLevel } from './dmDecode';
+import { detectCandidatesBySize, fitCorners, SIZE_PRIORITY } from './dmDetect';
 import { base64Codewords, layoutVariants, paddingScore, tailWordCounts } from './dmLayout';
 import { scoreStructure, structureCells } from './dmScore';
 import { encodeHighLevel } from './dmEncode';
 import { checkContent } from './gs1Check';
 import { encodeAscii } from './gs1';
-import { otsu, pointAt, sampleAt, type Frame, type Point, type SymbolCorners } from './pixels';
+import { luma, otsu, pointAt, project, sampleAt, type Frame, type Point, type SymbolCorners } from './pixels';
 import { reedSolomonDecode, reedSolomonDecodeWithErasures } from './rs';
 
 export type { Frame, Point, SymbolCorners };
@@ -1034,6 +1036,143 @@ export function recoverSymbolReport(
       ? problems
       : ['Восстановить не удалось: повреждений слишком много или код на кадре не найден.'],
   };
+}
+
+/** Настройки поиска символа собственным детектором. */
+export interface DetectorRecoveryOptions {
+  /** Сколько гипотез проверяем восстановлением. */
+  attempts?: number;
+  /** Приоритет размеров символа (36x36 — основной для МДЛП). */
+  sizes?: number[];
+  /** Бюджет времени на подгонку углов, мс. */
+  budgetMs?: number;
+}
+
+/** Ожидаемое начало кода по введённому GTIN: FNC1 + AI(01) + пары цифр. */
+function gtinPrefixCandidates(gtin: string): number[][] {
+  const digits = gtin.replace(/\D/g, '');
+  if (digits.length < 8) return [];
+  const body = digitWords(digits);
+  return [
+    [232, 131, ...body],
+    [232, ...body],
+  ];
+}
+
+/** Позиции модулей первых слов кода в области данных. */
+function prefixProbes(si: SymbolInfo, count: number): [number, number][][] {
+  const groups = visitMatrix(dataHeight(si), dataWidth(si));
+  return groups
+    .slice(0, count)
+    .map((group) => group.map(([r, c]) => symbolPosition(si, r, c)));
+}
+
+/**
+ * Сколько первых слов кода не совпало с ожидаемыми.
+ *
+ * Читаются только верхние строки области данных — в десять раз дешевле
+ * полного чтения символа, а для отбора гипотез этого хватает.
+ * Перебираются сдвиги сетки: углы детектора могут указывать на край модуля.
+ */
+function prefixMismatch(
+  frame: Frame,
+  corners: SymbolCorners,
+  si: SymbolInfo,
+  probes: [number, number][][],
+  expected: number[],
+): number {
+  const width = symbolWidth(si);
+  const height = symbolHeight(si);
+  const projector = project(corners);
+  const values: number[] = [];
+  let best = expected.length + 1;
+  for (const du of SHIFTS) {
+    for (const dv of SHIFTS) {
+      values.length = 0;
+      for (const group of probes) {
+        for (const [row, col] of group) {
+          const [x, y] = projector((col + 0.5 + du) / width, (row + 0.5 + dv) / height);
+          const px = Math.round(x);
+          const py = Math.round(y);
+          values.push(
+            px < 0 || py < 0 || px >= frame.width || py >= frame.height
+              ? 255
+              : luma(frame.data, (py * frame.width + px) * 4),
+          );
+        }
+      }
+      const threshold = otsu(Float64Array.from(values));
+      let mismatch = 0;
+      for (let word = 0; word < expected.length; word += 1) {
+        let value = 0;
+        for (let bit = 0; bit < 8; bit += 1) {
+          value = (value << 1) | (values[word * 8 + bit] < threshold ? 1 : 0);
+        }
+        if (value !== expected[word]) mismatch += 1;
+      }
+      if (mismatch < best) best = mismatch;
+    }
+  }
+  return best;
+}
+
+/**
+ * Восстановление по геометрии собственного детектора.
+ *
+ * Нужно там, где zxing символ не нашёл вовсе: он не нашёл — значит и положения
+ * не отдал, а восстановление без углов невозможно. Свой детектор находит
+ * гипотезы сетки даже на замазанном коде.
+ *
+ * Порядок работы:
+ * 1. детектор даёт гипотезы, дешёвые фильтры отсекают случайные сетки;
+ * 2. быстрая подгонка углов (структура символа);
+ * 3. отбор по содержимому: начало кода должно совпасть с введённым GTIN;
+ * 4. точная подгонка углов и восстановление для отобранных гипотез.
+ */
+export function recoverFromDetector(
+  frame: Frame,
+  hints?: RecoveryHints,
+  options: DetectorRecoveryOptions = {},
+): { code: RecoveredCode | null; problems: string[]; tried: number } {
+  const { attempts = 4, sizes = SIZE_PRIORITY, budgetMs = 1200 } = options;
+  const problems: string[] = [];
+  let tried = 0;
+
+  const groups = detectCandidatesBySize(frame, sizes, { budgetMs });
+  const expected = hints?.gtin ? gtinPrefixCandidates(hints.gtin) : [];
+
+  for (const [size, candidates] of groups) {
+    const si = bySize(size);
+    // Отбор по содержимому: гипотеза, где читается известный GTIN, — настоящая.
+    const shortlist: { candidate: (typeof candidates)[number]; mismatch: number }[] = [];
+    if (expected.length) {
+      const probes = prefixProbes(si, expected[0].length);
+      for (const candidate of candidates) {
+        let mismatch = expected[0].length;
+        for (const words of expected) {
+          mismatch = Math.min(mismatch, prefixMismatch(frame, candidate.corners, si, probes, words));
+        }
+        if (mismatch <= 2) shortlist.push({ candidate, mismatch });
+      }
+      shortlist.sort((a, b) => a.mismatch - b.mismatch);
+    }
+    const list = shortlist.length
+      ? shortlist.map((item) => item.candidate)
+      : candidates.slice(0, attempts);
+
+    for (const candidate of list.slice(0, attempts)) {
+      tried += 1;
+      const precise = fitCorners(frame, {
+        corners: candidate.corners,
+        size: candidate.size,
+        score: candidate.score,
+      });
+      const report = recoverSymbolReport(frame, precise.corners, hints);
+      if (report.code) return { code: report.code, problems: [], tried };
+      if (report.problems.length && !problems.length) problems.push(...report.problems);
+    }
+  }
+  return { code: null, problems, tried };
 }
 
 /** Диагностика одной сетки: сколько слов нужно стереть, чтобы прошёл RS. */
