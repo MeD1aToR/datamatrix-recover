@@ -10,6 +10,8 @@ import {
   type ReaderOptions,
 } from 'zxing-wasm/reader';
 
+import { recoverSymbol, type RecoveryHints } from './dmRecover';
+
 let prepared = false;
 
 /** Настраивает загрузку wasm из public/wasm. Вызывается один раз. */
@@ -112,6 +114,50 @@ export interface ScanAttempt {
   results: ReadResult[];
   /** Текст ошибки, если попытка завершилась исключением. */
   error?: string;
+}
+
+/** Результат восстановления кода, который не прочитался обычным способом. */
+export interface RecoveredResult {
+  text: string;
+  gs1: boolean;
+  /** Чем получено: обычное чтение, по стёртым словам или по подсказкам. */
+  mode: 'decoded' | 'erasures' | 'hints';
+  /** Сколько кодовых слов исправлено. */
+  errors: number;
+  /** Размер символа в модулях. */
+  size: number;
+  /** Найдены ли в тексте введённые значения. */
+  confirmed: { gtin: boolean; sn: boolean };
+}
+
+/**
+ * Восстановление кода, который zxing нашёл, но не смог прочитать:
+ * снимаем матрицу по найденному положению символа и правим ошибки.
+ *
+ * hints — то, что пользователь ввёл вручную (GTIN, серийный номер):
+ * значения GTIN подставляются как известные, это помогает исправить ошибки.
+ */
+export async function recoverDataMatrix(
+  imageData: ImageData,
+  hints?: RecoveryHints,
+): Promise<RecoveredResult | null> {
+  prepareScanner();
+  const binarizers: BinarizerName[] = ['LocalAverage', 'GlobalHistogram', 'FixedThreshold'];
+  const frame = {
+    data: imageData.data,
+    width: imageData.width,
+    height: imageData.height,
+  };
+
+  for (const binarizer of binarizers) {
+    const results = await readBarcodes(imageData, baseReaderOptions({ binarizer, returnErrors: true }));
+    for (const result of results) {
+      if (!result.position) continue;
+      const recovered = recoverSymbol(frame, result.position, hints);
+      if (recovered) return recovered;
+    }
+  }
+  return null;
 }
 
 /** Попытки чтения разными бинаризаторами; на первом успешном останавливаемся. */

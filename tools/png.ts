@@ -107,6 +107,29 @@ export function decodePng(buf: Buffer): PngImage {
   return { width: ihdr.width, height: ihdr.height, gray };
 }
 
+/** Оттенки серого -> PNG (8 бит). */
+export function grayToPng(gray: Uint8Array, width: number, height: number): Buffer {
+  const raw = Buffer.alloc((width + 1) * height);
+  let p = 0;
+  for (let y = 0; y < height; y += 1) {
+    raw[p] = 0;
+    p += 1;
+    raw.set(gray.subarray(y * width, (y + 1) * width), p);
+    p += width;
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 0;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
 /** Матрица 0/1 -> PNG (8 бит, оттенки серого). */
 export function matrixToPng(matrix: number[][], modulePx: number, quiet: number): Buffer {
   const n = matrix.length;

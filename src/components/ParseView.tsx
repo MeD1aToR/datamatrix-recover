@@ -6,6 +6,8 @@ import { describeAi, formatElementString, type Analysis } from '../lib/analyze';
 interface ParseViewProps {
   analysis: Analysis;
   onGenerate: (content: string) => void;
+  /** Код восстановлен исправлением ошибок — стоит сверить с этикеткой. */
+  recovered?: boolean;
 }
 
 function CopyButton({ text, label = 'Копировать' }: { text: string; label?: string }) {
@@ -27,7 +29,7 @@ function CopyButton({ text, label = 'Копировать' }: { text: string; la
   );
 }
 
-export default function ParseView({ analysis, onGenerate }: ParseViewProps) {
+export default function ParseView({ analysis, onGenerate, recovered }: ParseViewProps) {
   const elementString = formatElementString(analysis);
   const gs1Badge = analysis.isGs1 ? (
     <span className="badge ok">GS1 · ]d2</span>
@@ -39,6 +41,11 @@ export default function ParseView({ analysis, onGenerate }: ParseViewProps) {
 
   return (
     <>
+      {recovered && (
+        <div className="notice warn" style={{ marginBottom: 12 }}>
+          Код восстановлен исправлением ошибок. Сверьте содержимое с этикеткой перед использованием.
+        </div>
+      )}
       <div className="card">
         <div className="spread">
           <h2 style={{ margin: 0 }}>Символ</h2>

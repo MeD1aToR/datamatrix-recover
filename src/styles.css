@@ -222,6 +222,24 @@ textarea {
   min-height: 96px;
 }
 
+.field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.field input {
+  font-family: var(--mono);
+}
+
 input:focus,
 textarea:focus,
 select:focus,

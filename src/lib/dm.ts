@@ -164,6 +164,17 @@ export function gmul(a: number, b: number): number {
   return ALOG[(LOG[a] + LOG[b]) % 255];
 }
 
+/** α^n в поле GF(256) (n может быть отрицательным). */
+export function gexp(n: number): number {
+  return ALOG[((n % 255) + 255) % 255];
+}
+
+/** Обратный элемент в поле GF(256). */
+export function ginv(a: number): number {
+  if (a === 0) return 0;
+  return ALOG[(255 - LOG[a]) % 255];
+}
+
 /** Порождающие полиномы для длин ECC (5..62). */
 const FACTORS: number[][] = [
   [228, 48, 15, 111, 62],
@@ -407,6 +418,50 @@ export function encodeLowLevel(placementMatrix: number[][], si: SymbolInfo): num
     }
   }
   return matrix;
+}
+
+/**
+ * Известная структура символа: finder- и timing-паттерны.
+ * 1 — тёмный модуль, 0 — светлый, null — область данных.
+ * По этой структуре выравнивается сетка при съёмке матрицы с фото.
+ */
+export function symbolStructure(si: SymbolInfo): (number | null)[][] {
+  const height = symbolHeight(si);
+  const width = symbolWidth(si);
+  const out: (number | null)[][] = Array.from({ length: height }, () =>
+    new Array<number | null>(width).fill(null),
+  );
+  let matrixY = 0;
+  for (let y = 0; y < dataHeight(si); y += 1) {
+    if (y % si.blockH === 0) {
+      for (let x = 0; x < width; x += 1) out[matrixY][x] = x % 2 === 0 ? 1 : 0;
+      matrixY += 1;
+    }
+    let matrixX = 0;
+    for (let x = 0; x < dataWidth(si); x += 1) {
+      if (x % si.blockW === 0) {
+        out[matrixY][matrixX] = 1;
+        matrixX += 1;
+      }
+      out[matrixY][matrixX] = null;
+      matrixX += 1;
+      if (x % si.blockW === si.blockW - 1) {
+        out[matrixY][matrixX] = y % 2 === 0 ? 1 : 0;
+        matrixX += 1;
+      }
+    }
+    matrixY += 1;
+    if (y % si.blockH === si.blockH - 1) {
+      for (let x = 0; x < width; x += 1) out[matrixY][x] = 1;
+      matrixY += 1;
+    }
+  }
+  return out;
+}
+
+/** Позиция модуля области данных в полном символе. */
+export function symbolPosition(si: SymbolInfo, y: number, x: number): [number, number] {
+  return [y + 1 + Math.floor(y / si.blockH) * 2, x + 1 + Math.floor(x / si.blockW) * 2];
 }
 
 /** Кодовое слово заполнения (PAD) ISO 16022. */

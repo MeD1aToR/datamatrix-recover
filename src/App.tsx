@@ -64,7 +64,7 @@ export default function App() {
         {tab === 'scan' && <ScannerTab onCode={handleCode} />}
         {tab === 'parse' &&
           (analysis ? (
-            <ParseView analysis={analysis} onGenerate={handleGenerate} />
+            <ParseView analysis={analysis} onGenerate={handleGenerate} recovered={code?.recovered} />
           ) : (
             <div className="card">
               <h2>Код не получен</h2>

@@ -1,7 +1,14 @@
-import { useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 
+import type { RecoveryHints } from '../lib/dmRecover';
 import { enhanceVariants, estimateSharpness } from '../lib/preprocess';
-import { decodeErrorHint, isDecoded, readDataMatrix } from '../lib/scan';
+import {
+  decodeErrorHint,
+  isDecoded,
+  readDataMatrix,
+  recoverDataMatrix,
+  type RecoveredResult,
+} from '../lib/scan';
 import { useCameraScanner } from '../hooks/useCameraScanner';
 import type { ReadResult } from 'zxing-wasm/reader';
 
@@ -10,6 +17,12 @@ export interface ScannedCode {
   symbologyIdentifier: string | null;
   contentType: string | null;
   source: 'camera' | 'file' | 'manual';
+  /** Код восстановлен исправлением ошибок, а не прочитан как есть. */
+  recovered?: boolean;
+  /** Как восстановлено: по стёртым словам или по подсказкам. */
+  recovery?: 'erasures' | 'hints';
+  /** Подтверждено ли введённым GTIN. */
+  gtinConfirmed?: boolean;
 }
 
 interface ScannerTabProps {
@@ -25,19 +38,51 @@ function toCode(result: ReadResult, source: ScannedCode['source']): ScannedCode 
   };
 }
 
+function toRecoveredCode(result: RecoveredResult, source: ScannedCode['source']): ScannedCode {
+  return {
+    text: result.text,
+    symbologyIdentifier: result.gs1 ? ']d2' : null,
+    contentType: null,
+    source,
+    recovered: true,
+    recovery: result.mode === 'decoded' ? 'erasures' : result.mode,
+    gtinConfirmed: result.confirmed.gtin,
+  };
+}
+
 export default function ScannerTab({ onCode }: ScannerTabProps) {
   const [manual, setManual] = useState('');
+  const [gtin, setGtin] = useState('');
+  const [sn, setSn] = useState('');
   const [busy, setBusy] = useState(false);
   const [photoError, setPhotoError] = useState<string | null>(null);
   const [sharpness, setSharpness] = useState<number | null>(null);
   const [hint, setHint] = useState<string | null>(null);
+  const [recoveryNote, setRecoveryNote] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const lastPhotoRef = useRef<ImageData | null>(null);
+
+  /** Подсказки, введённые пользователем: помогают исправить ошибки. */
+  const hints = useCallback((): RecoveryHints => {
+    const out: RecoveryHints = {};
+    const cleanGtin = gtin.replace(/\D/g, '');
+    if (cleanGtin.length >= 8) out.gtin = cleanGtin;
+    if (sn.trim().length >= 2) out.sn = sn.trim();
+    return out;
+  }, [gtin, sn]);
 
   const handleDetected = (result: ReadResult) => {
     onCode(toCode(result, 'camera'));
   };
 
-  const scanner = useCameraScanner(handleDetected, setHint);
+  const handleRecovered = (result: RecoveredResult) => {
+    onCode(toRecoveredCode(result, 'camera'));
+  };
+
+  const scanner = useCameraScanner(handleDetected, setHint, {
+    getHints: hints,
+    onRecovered: handleRecovered,
+  });
 
   /** Камера в браузере доступна только в защищённом контексте (https или localhost). */
   const cameraAvailable = window.isSecureContext;
@@ -71,6 +116,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       bitmap.close?.();
 
       setSharpness(estimateSharpness(imageData));
+      lastPhotoRef.current = imageData;
 
       // Сначала исходный кадр, затем улучшенные варианты и разные бинаризаторы.
       const variants = [imageData, ...enhanceVariants(imageData).map((v) => v.imageData)];
@@ -88,6 +134,17 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           failure = results.find((r) => r.error) ?? failure;
         }
       }
+
+      // Обычное чтение не вышло — пробуем исправить ошибки по введённым значениям.
+      const hintValues = hints();
+      if (hintValues.gtin) {
+        const recovered = await recoverDataMatrix(imageData, hintValues);
+        if (recovered) {
+          onCode(toRecoveredCode(recovered, 'file'));
+          return;
+        }
+      }
+
       setPhotoError(
         failure
           ? decodeErrorHint(failure) ?? 'Код на фото не распознан.'
@@ -109,6 +166,36 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       contentType: null,
       source: 'manual',
     });
+  };
+
+  /** Восстановление кода по введённым значениям. */
+  const runRecovery = async () => {
+    setBusy(true);
+    setRecoveryNote(null);
+    try {
+      const fromPhoto = lastPhotoRef.current;
+      const frame = fromPhoto ?? scanner.capture();
+      if (!frame) {
+        setRecoveryNote('Нет кадра: загрузите фото кода или включите камеру.');
+        return;
+      }
+      const recovered = await recoverDataMatrix(frame, hints());
+      if (!recovered) {
+        setRecoveryNote(
+          'Восстановить не удалось: повреждений слишком много или код на кадре не найден.',
+        );
+        return;
+      }
+      onCode(toRecoveredCode(recovered, fromPhoto ? 'file' : 'camera'));
+      setRecoveryNote(
+        `Код восстановлен: исправлено ${recovered.errors} слов` +
+          (recovered.confirmed.gtin ? ', GTIN подтверждён.' : '.'),
+      );
+    } catch (e) {
+      setRecoveryNote(`Не удалось восстановить код: ${(e as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -209,6 +296,50 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
             {sharpness < 30
               ? 'Кадр заметно размыт — распознавание может не удаться.'
               : 'Резкость кадра в норме.'}
+          </div>
+        )}
+      </div>
+
+      <div className="card">
+        <h2>Восстановление по подсказкам</h2>
+        <p className="hint">
+          Если код не читается («контрольная сумма не сошлась»), введите известные значения — они
+          помогут исправить ошибки в коде. GTIN подставляется как достоверное значение, по
+          серийному номеру проверяется результат.
+        </p>
+        <div className="field-grid">
+          <label className="field">
+            <span>GTIN</span>
+            <input
+              type="text"
+              value={gtin}
+              onChange={(e) => setGtin(e.target.value)}
+              inputMode="numeric"
+              placeholder="03760001043051"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+            />
+          </label>
+          <label className="field">
+            <span>Серийный номер (SN)</span>
+            <input
+              type="text"
+              value={sn}
+              onChange={(e) => setSn(e.target.value)}
+              placeholder="22AYW17AP2P6H"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+            />
+          </label>
+        </div>
+        <button className="btn primary" style={{ marginTop: 10 }} onClick={runRecovery} disabled={busy}>
+          {busy ? 'Восстанавливаем…' : 'Восстановить код'}
+        </button>
+        {recoveryNote && (
+          <div className="notice info" style={{ marginTop: 12 }}>
+            {recoveryNote}
           </div>
         )}
       </div>

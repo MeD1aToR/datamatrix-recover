@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import type { RecoveryHints } from '../lib/dmRecover';
 import { averageFrames, enhanceVariants } from '../lib/preprocess';
-import { decodeErrorHint, isDecoded, readDataMatrix } from '../lib/scan';
+import {
+  decodeErrorHint,
+  isDecoded,
+  readDataMatrix,
+  recoverDataMatrix,
+  type RecoveredResult,
+} from '../lib/scan';
 import type { ReadResult } from 'zxing-wasm/reader';
 
 export type ScannerState = 'idle' | 'starting' | 'running' | 'error';
@@ -29,6 +36,15 @@ export interface CameraScanner {
   stop: () => void;
   toggleTorch: () => void;
   setZoom: (zoom: number) => void;
+  /** Снять текущий кадр камеры — для восстановления кода по подсказкам. */
+  capture: () => ImageData | null;
+}
+
+export interface CameraScannerOptions {
+  /** Значения, введённые пользователем вручную (GTIN, SN). */
+  getHints?: () => RecoveryHints | undefined;
+  /** Код восстановлен, хотя обычное чтение не удалось. */
+  onRecovered?: (result: RecoveredResult) => void;
 }
 
 /**
@@ -38,6 +54,7 @@ export interface CameraScanner {
 export function useCameraScanner(
   onDetected: (result: ReadResult) => void,
   onHint?: (hint: string | null) => void,
+  options?: CameraScannerOptions,
 ): CameraScanner {
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -105,23 +122,38 @@ export function useCameraScanner(
   }, []);
 
   /** Попытки чтения одного кадра: от простого к сложному. */
-  const tryRead = useCallback(async (frame: ImageData): Promise<ReadResult | null> => {
-    const attempts = [
-      { binarizer: 'LocalAverage' as const },
-      { binarizer: 'LocalAverage' as const, tryDenoise: true },
-      { binarizer: 'GlobalHistogram' as const },
-      { binarizer: 'FixedThreshold' as const },
-    ];
-    let failure: ReadResult | null = null;
-    for (const attempt of attempts) {
-      const results = await readDataMatrix(frame, { ...attempt, returnErrors: true });
-      const decoded = results.find(isDecoded);
-      if (decoded) return decoded;
-      failure = results.find((r) => r.error) ?? failure;
-    }
-    if (failure) publishHint(decodeErrorHint(failure));
-    return null;
-  }, [publishHint]);
+  const tryRead = useCallback(
+    async (frame: ImageData): Promise<ReadResult | RecoveredResult | null> => {
+      const attempts = [
+        { binarizer: 'LocalAverage' as const },
+        { binarizer: 'LocalAverage' as const, tryDenoise: true },
+        { binarizer: 'GlobalHistogram' as const },
+        { binarizer: 'FixedThreshold' as const },
+      ];
+      let failure: ReadResult | null = null;
+      for (const attempt of attempts) {
+        const results = await readDataMatrix(frame, { ...attempt, returnErrors: true });
+        const decoded = results.find(isDecoded);
+        if (decoded) return decoded;
+        failure = results.find((r) => r.error) ?? failure;
+      }
+
+      // Чтение не вышло: если пользователь подсказал GTIN, пробуем исправить
+      // ошибки сами — значения из подсказки считаются известными.
+      const hints = options?.getHints?.();
+      if (hints?.gtin) {
+        const recovered = await recoverDataMatrix(frame, hints);
+        if (recovered) {
+          options?.onRecovered?.(recovered);
+          return recovered;
+        }
+      }
+
+      if (failure) publishHint(decodeErrorHint(failure));
+      return null;
+    },
+    [options, publishHint],
+  );
 
   const loop = useCallback(async () => {
     if (busyRef.current) {
@@ -152,7 +184,7 @@ export function useCameraScanner(
 
         const found = await tryRead(merged);
         if (found) {
-          onDetected(found);
+          if (!('mode' in found)) onDetected(found);
           publishHint(null);
           stop();
           return;
@@ -164,7 +196,7 @@ export function useCameraScanner(
           if (full) {
             const strong = await tryRead(full);
             if (strong) {
-              onDetected(strong);
+              if (!('mode' in strong)) onDetected(strong);
               publishHint(null);
               stop();
               return;
@@ -273,6 +305,9 @@ export function useCameraScanner(
       .catch(() => setZoomState(1));
   }, []);
 
+  /** Снять текущий кадр камеры — для восстановления кода по подсказкам. */
+  const capture = useCallback(() => grabFrame(FULL_SIDE), [grabFrame]);
+
   useEffect(() => () => stop(), [stop]);
 
   return {
@@ -288,5 +323,6 @@ export function useCameraScanner(
     stop,
     toggleTorch,
     setZoom,
+    capture,
   };
 }
