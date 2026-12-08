@@ -56,17 +56,22 @@ function dateAgrees(codeValue: string, label: string): boolean {
 const GS_ALIASES = /[␟�]/g;
 
 /**
- * Длина подписи в байтах: сырые байты или base64.
+ * Длина подписи в байтах: Base64-текст или сырые байты.
  * null — значение не похоже на подпись.
  */
 export function signatureLength(value: string): number | null {
-  if (value.length === SIGNATURE_BYTES) return SIGNATURE_BYTES;
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value) || value.length % 4 !== 0) return null;
-  try {
-    return atob(value).length;
-  } catch {
-    return null;
+  let decoded: number | null = null;
+  if (/^[A-Za-z0-9+/]+={0,2}$/.test(value) && value.length % 4 === 0) {
+    try {
+      decoded = atob(value).length;
+    } catch {
+      decoded = null;
+    }
   }
+  // Подпись — это 32 или 64 байта: Base64-текст или сырые байты.
+  if (decoded === SIGNATURE_BYTES || decoded === SIGNATURE_BYTES * 2) return decoded;
+  if (value.length === SIGNATURE_BYTES || value.length === SIGNATURE_BYTES * 2) return value.length;
+  return decoded;
 }
 
 /**
@@ -84,8 +89,9 @@ export function checkContent(text: string, expected: ContentExpectations = {}): 
     if (el.unknown && el.ai) {
       problems.push(`AI (${el.ai}) не найден в справочнике — содержимое повреждено.`);
     }
-    // Подпись (92) — это бинарные байты, они легальны; остальные поля — текст.
-    if (el.ai !== '92' && /[^\x20-\x7e]/.test(el.value)) {
+    // Подпись (92/93) — это бинарные байты или Base64, они легальны;
+    // остальные поля — текст.
+    if (el.ai !== '92' && el.ai !== '93' && /[^\x20-\x7e]/.test(el.value)) {
       problems.push(`AI (${el.ai || '?'}): значение содержит непечатные символы.`);
     }
   }
@@ -107,18 +113,21 @@ export function checkContent(text: string, expected: ContentExpectations = {}): 
   const serials = groups.filter((el) => el.ai === '21');
   if (!serials.length) problems.push('Нет группы (21) — серийный номер не найден.');
 
-  const keys = groups.filter((el) => el.ai === '91');
-  if (!keys.length) problems.push('Нет группы (91) — ключ подписи не найден.');
+  // Ключ подписи (91) есть не во всех кодах: в лекарственных препаратах
+  // подпись идёт сразу под тегом (93).
 
-  const signatures = groups.filter((el) => el.ai === '92');
+  const signatures = groups.filter((el) => el.ai === '92' || el.ai === '93');
   if (!signatures.length) {
-    problems.push('Нет группы (92) — криптографическая подпись не найдена.');
+    problems.push('Нет группы (92) или (93) — криптографическая подпись не найдена.');
   } else {
-    const length = signatureLength(signatures[0].value);
+    const signature = signatures[0];
+    const length = signatureLength(signature.value);
     if (length === null) {
-      problems.push('AI (92): значение не похоже на криптографическую подпись.');
-    } else if (length !== SIGNATURE_BYTES) {
-      problems.push(`AI (92): подпись должна быть ${SIGNATURE_BYTES} байт, получено ${length}.`);
+      problems.push(`AI (${signature.ai}): значение не похоже на криптографическую подпись.`);
+    } else if (length !== SIGNATURE_BYTES && length !== SIGNATURE_BYTES * 2) {
+      problems.push(
+        `AI (${signature.ai}): подпись должна быть ${SIGNATURE_BYTES} байт, получено ${length}.`,
+      );
     }
   }
 

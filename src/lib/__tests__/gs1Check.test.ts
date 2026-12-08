@@ -21,7 +21,23 @@ describe('Строгая проверка содержимого кода', () =
     const check = checkContent(BROKEN);
     expect(check.ok).toBe(false);
     expect(check.problems.join(' ')).toContain('(92)');
-    expect(check.problems.join(' ')).toContain('(91)');
+  });
+
+  it('принимает код без ключа подписи, с подписью в теге (93)', () => {
+    const pharma = `010466015365847121000006JLIGQDQ${GS}93DlquiZFgBK2KzY6h27x9DEcd3lWoPra4bvovNY/tfbk=`;
+    const check = checkContent(pharma);
+    expect(check.problems).toEqual([]);
+    expect(check.ok).toBe(true);
+  });
+
+  it('ловит подпись неверной длины', () => {
+    const short = VALID.replace(
+      '92DlquiZFgBK2KzY6h27x9DEcd3lWoPra4bvovNY/tfbk=',
+      '92DlquiZFgBK2KzY6h27x9DEcd3lWoPra4bvovNY/t',
+    );
+    const check = checkContent(short);
+    expect(check.ok).toBe(false);
+    expect(check.problems.join(' ')).toContain('подпись должна быть');
   });
 
   it('ловит неверную контрольную цифру GTIN', () => {

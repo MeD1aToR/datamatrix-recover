@@ -1,0 +1,145 @@
+/**
+ * Раскладка содержимого кода маркировки.
+ *
+ * Длины сегментов известны заранее: FNC1, «01»+GTIN, «21»+серийный номер,
+ * «10»+серия, «91»+ключ подписи, «92»/«93»+подпись и заполнение символа.
+ * Поэтому границы зоны подписи и положение заполнения вычисляются точно,
+ * а не подбираются перебором по содержимому.
+ *
+ * Заполнение символа детерминировано (ISO/IEC 16022: PAD + псевдослучайная
+ * последовательность 253) — значит, слова заполнения известны наверняка и
+ * не тратят ресурс коррекции Reed-Solomon.
+ */
+
+import { padCodewords } from './dm';
+import { encodeAscii } from './gs1';
+
+/** AI, под которым лежит криптографическая подпись. */
+export type SignatureAi = '92' | '93';
+
+/** Подсказки, нужные для построения раскладки. */
+export interface LayoutHints {
+  /** GTIN: 13 или 14 цифр. */
+  gtin?: string;
+  /** Серийный номер. */
+  sn?: string;
+  /** Серия (номер партии). */
+  series?: string;
+}
+
+/** Раскладка содержимого кода. */
+export interface Layout {
+  /** Кодовые слова до начала подписи: значение известно либо null (ключ подписи). */
+  words: (number | null)[];
+  /** AI, под которым лежит подпись. */
+  ai: SignatureAi;
+  /** Описание раскладки — для отчёта о неудаче. */
+  label: string;
+}
+
+/** Кодовое слово FNC1 — признак режима GS1 в первой позиции. */
+const FNC1 = 232;
+
+/** Разделитель групп (GS). */
+const GS_WORD = 30;
+
+/** Сколько слов может занимать ключ подписи AI (91): 2, 3 или 4. */
+const KEY_WORD_COUNTS = [3, 2, 4];
+
+/** Алфавит Base64 — им записана криптографическая подпись. */
+const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/** Кодовые слова ASCII-текста: пара цифр -> одно слово, остальное -> по символу. */
+export function asciiWords(text: string): number[] {
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i += 1) bytes[i] = text.charCodeAt(i);
+  return encodeAscii(bytes, { fnc1First: false });
+}
+
+/**
+ * Варианты раскладки содержимого.
+ *
+ * Порядок — от самого вероятного к самому редкому: сначала ключ подписи (91)
+ * и подпись в теге 92 (как в кодах «Честного знака»), затем варианты без
+ * ключа и с тегом 93 (так кодируют лекарственные препараты). Поле (10)
+ * с серией партии добавляется последним: в коде его может не быть.
+ */
+export function layoutVariants(hints: LayoutHints): Layout[] {
+  const gtin = hints.gtin?.replace(/\D/g, '') ?? '';
+  if (gtin.length < 8) return [];
+  const sn = hints.sn?.trim() ?? '';
+  const series = hints.series?.trim() ?? '';
+
+  const head: number[] = [FNC1, ...asciiWords(`01${gtin}`)];
+  // Разделитель ставится после поля переменной длины, перед следующей группой.
+  const serial: number[] = sn.length >= 2 ? [...asciiWords(`21${sn}`), GS_WORD] : [];
+  const out: Layout[] = [];
+
+  for (const withBatch of [false, true]) {
+    if (withBatch && series.length < 2) continue;
+    const batch: number[] = withBatch ? [...asciiWords(`10${series}`), GS_WORD] : [];
+    for (const ai of ['92', '93'] as SignatureAi[]) {
+      for (const keyWords of [...KEY_WORD_COUNTS, 0]) {
+        const key: (number | null)[] = [];
+        if (keyWords) {
+          key.push(...asciiWords('91'), ...new Array<number | null>(keyWords).fill(null), GS_WORD);
+        }
+        out.push({
+          words: [...head, ...serial, ...batch, ...key, ...asciiWords(ai)],
+          ai,
+          label: keyWords
+            ? `${withBatch ? 'с серией (10), ' : ''}ключ подписи (91) из ${keyWords} слов, подпись в теге (${ai})`
+            : `${withBatch ? 'с серией (10), ' : ''}подпись в теге (${ai}) без ключа подписи`,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+/** Допустимые кодовые слова символа Base64 в ASCII-режиме. */
+export function base64Codewords(): Set<number> {
+  const out = new Set<number>();
+  for (const ch of BASE64_CHARS) out.add(ch.charCodeAt(0) + 1);
+  // Пара цифр тоже допустима: обе цифры есть в алфавите Base64.
+  for (let value = 0; value < 100; value += 1) out.add(130 + value);
+  return out;
+}
+
+/** Кандидат на начало заполнения символа. */
+export interface PaddingCandidate {
+  /** Индекс первого слова заполнения. */
+  start: number;
+  /** Сколько слов заполнения совпало со считанными. */
+  matches: number;
+}
+
+/**
+ * Сколько слов заполнения совпало со считанными.
+ *
+ * Заполнение детерминировано, поэтому настоящее начало выдаёт себя
+ * совпадением последовательности со считанными словами; остальные места
+ * совпадают случайно (вероятность ~1/256 на слово).
+ */
+export function paddingScore(codewords: number[], capacity: number, start: number): number {
+  const expected = padCodewords(new Array(start).fill(0), capacity).slice(start);
+  let matches = 0;
+  for (let i = 0; i < expected.length; i += 1) {
+    if (codewords[start + i] === expected[i]) matches += 1;
+  }
+  return matches;
+}
+
+/**
+ * Сколько слов может занимать подпись из `chars` символов Base64.
+ *
+ * Слово держит одну букву или пару цифр, поэтому символов не меньше, чем слов,
+ * и не больше, чем вдвое. Пары цифр в Base64 встречаются редко, поэтому
+ * берём верхнюю часть диапазона.
+ */
+export function tailWordCounts(chars: number): number[] {
+  const min = Math.ceil(chars * 0.85);
+  const out: number[] = [];
+  for (let words = min; words <= chars; words += 1) out.push(words);
+  return out;
+}

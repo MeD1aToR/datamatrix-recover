@@ -22,6 +22,7 @@ import {
   type SymbolInfo,
 } from './dm';
 import { decodeHighLevel } from './dmDecode';
+import { base64Codewords, layoutVariants, paddingScore, tailWordCounts } from './dmLayout';
 import { scoreStructure, structureCells } from './dmScore';
 import { encodeHighLevel } from './dmEncode';
 import { checkContent } from './gs1Check';
@@ -97,7 +98,7 @@ function cellValue(
 }
 
 /** Снимает яркость всех ячеек сетки n x n. */
-function sampleGrid(
+export function sampleGrid(
   frame: Frame,
   corners: SymbolCorners,
   n: number,
@@ -380,7 +381,7 @@ function decodeMatrix(
 const wordModulesCache = new Map<number, [number, number][][]>();
 
 /** Модули каждого кодового слова символа (по размещению ISO 16022). */
-function wordModulesOf(si: SymbolInfo): [number, number][][] {
+export function wordModulesOf(si: SymbolInfo): [number, number][][] {
   const key = symbolWidth(si);
   let value = wordModulesCache.get(key);
   if (!value) {
@@ -420,7 +421,7 @@ function knownPrefixVariants(hints: RecoveryHints): number[][] {
  * наверняка (GTIN и серийный номер), должна читаться верно.
  * Возвращает null, если ни один вариант не похож на правду.
  */
-function calibrateByKnown(
+export function calibrateByKnown(
   frame: Frame,
   corners: SymbolCorners,
   size: number,
@@ -431,8 +432,8 @@ function calibrateByKnown(
   const win = windowRadius(corners, size);
   const structure = structureCells(si);
 
-  let best: { du: number; dv: number; bad: number; known: number } | null = null;
-
+  // Известные биты по каждому варианту состава кода.
+  const variants: { row: number; col: number; bit: number }[][] = [];
   for (const prefix of knownPrefixVariants(hints)) {
     const known: { row: number; col: number; bit: number }[] = [];
     for (let w = 0; w < prefix.length; w += 1) {
@@ -443,41 +444,50 @@ function calibrateByKnown(
         known.push({ row, col, bit: (prefix[w] >> (7 - bit)) & 1 });
       }
     }
-    if (known.length < 32) continue;
+    if (known.length >= 32) variants.push(known);
+  }
+  if (!variants.length) return null;
+  const knownBits = variants.reduce((sum, v) => sum + v.length, 0);
 
-    for (let du = -0.5; du <= 0.5001; du += 0.05) {
-      for (let dv = -0.5; dv <= 0.5001; dv += 0.05) {
-        // Порог — по структурным модулям: они известны и разбросаны по периметру.
-        let darkSum = 0;
-        let darkCount = 0;
-        let lightSum = 0;
-        let lightCount = 0;
-        for (const cell of structure) {
-          const value = cellValue(frame, corners, size, cell.row, cell.col, du, dv, win);
-          if (cell.dark) {
-            darkSum += value;
-            darkCount += 1;
-          } else {
-            lightSum += value;
-            lightCount += 1;
-          }
-        }
-        if (!darkCount || !lightCount) continue;
-        const threshold = (darkSum / darkCount + lightSum / lightCount) / 2;
+  // Порог — по структурным модулям: они известны и разбросаны по периметру.
+  // Он не зависит от сдвига, поэтому считается один раз.
+  let darkSum = 0;
+  let darkCount = 0;
+  let lightSum = 0;
+  let lightCount = 0;
+  for (const cell of structure) {
+    const value = cellValue(frame, corners, size, cell.row, cell.col, 0, 0, win);
+    if (cell.dark) {
+      darkSum += value;
+      darkCount += 1;
+    } else {
+      lightSum += value;
+      lightCount += 1;
+    }
+  }
+  if (!darkCount || !lightCount) return null;
+  const threshold = (darkSum / darkCount + lightSum / lightCount) / 2;
 
-        let bad = 0;
+  let best: { du: number; dv: number; bad: number } | null = null;
+  for (let du = -0.5; du <= 0.5001; du += 0.05) {
+    for (let dv = -0.5; dv <= 0.5001; dv += 0.05) {
+      // Несовпадения считаем по всем вариантам сразу: длинный префикс
+      // (GTIN и серийный номер) весит больше короткого, иначе калибровка
+      // цепляется за случайное совпадение в одном поле и берёт не ту сетку.
+      let bad = 0;
+      for (const known of variants) {
         for (const k of known) {
           const value = cellValue(frame, corners, size, k.row, k.col, du, dv, win);
           if ((value < threshold ? 1 : 0) !== k.bit) bad += 1;
         }
-        if (!best || bad < best.bad) best = { du, dv, bad, known: known.length };
       }
+      if (!best || bad < best.bad) best = { du, dv, bad };
     }
   }
 
   // Если известные биты не сходятся — значит, гипотеза о составе кода неверна,
   // и сдвиг по ним только навредит.
-  if (!best || best.bad > best.known * 0.25) return null;
+  if (!best || best.bad > knownBits * 0.25) return null;
   return { du: best.du, dv: best.dv };
 }
 
@@ -490,6 +500,56 @@ function isJunkByte(value: number): boolean {
   if (value >= 230 && value <= 237) return true;
   if (value >= 242 && value <= 253) return true;
   return value === 255;
+}
+
+/**
+ * Разброс яркости вокруг модуля (кольцо радиуса 2 модуля).
+ * В повреждённом месте модули сливаются: разброс падает.
+ */
+function localRange(values: Float64Array, size: number, row: number, col: number): number {
+  let min = 255;
+  let max = 0;
+  for (let dr = -2; dr <= 2; dr += 1) {
+    for (let dc = -2; dc <= 2; dc += 1) {
+      if (Math.max(Math.abs(dr), Math.abs(dc)) !== 2) continue;
+      const rr = row + dr;
+      const cc = col + dc;
+      if (rr < 0 || cc < 0 || rr >= size || cc >= size) continue;
+      const value = values[rr * size + cc];
+      if (value < min) min = value;
+      if (value > max) max = value;
+    }
+  }
+  return max - min;
+}
+
+/**
+ * Оценивает кодовые слова по картинке, а не по значениям байт: в крипто-хвосте
+ * байты выглядят случайными, и по ним почти каждое слово кажется подозрительным.
+ * Уверенность модуля — запас от порога плюс разброс яркости вокруг него.
+ */
+export function damagedWords(
+  si: SymbolInfo,
+  values: Float64Array,
+  size: number,
+  threshold: number,
+): number[] {
+  const modules = wordModulesOf(si);
+  const scored: { index: number; weakness: number }[] = [];
+  for (let w = 0; w < modules.length; w += 1) {
+    const group = modules[w];
+    if (!group) continue;
+    let weakness = Infinity;
+    for (const [row, col] of group) {
+      const margin = Math.abs(values[row * size + col] - threshold);
+      const spread = localRange(values, size, row, col);
+      const score = margin + spread;
+      if (score < weakness) weakness = score;
+    }
+    scored.push({ index: w, weakness });
+  }
+  scored.sort((a, b) => a.weakness - b.weakness);
+  return scored.map((s) => s.index);
 }
 
 /**
@@ -663,6 +723,109 @@ function recoverByStructure(
 }
 
 /**
+ * Восстановление по известной раскладке содержимого.
+ *
+ * Известные слова подставляются как достоверные и защищаются от правок,
+ * слова подписи с нарушенным алфавитом Base64 стираются, заполнение
+ * символа вычисляется точно. Reed-Solomon достраивает ключ подписи,
+ * подпись и исправляет оставшиеся ошибки.
+ */
+function recoverByLayout(
+  codewords: number[],
+  si: SymbolInfo,
+  size: number,
+  hints: RecoveryHints,
+  values: Float64Array,
+): { code: RecoveredCode | null; problems: string[] } {
+  const problems: string[] = [];
+  const ranking = damagedWords(si, values, size, otsu(values));
+  const base64 = base64Codewords();
+  /** Подпись: 44 символа Base64 (32 байта) или 88 (64 байта). */
+  const tailCounts = [...tailWordCounts(44), ...tailWordCounts(88)].sort((a, b) => b - a);
+  /** Сколько слов подписи не похоже на Base64 — для честного отчёта. */
+  let worstTail = 0;
+
+  for (const layout of layoutVariants(hints)) {
+    const knownCount = layout.words.length;
+    const base = [...codewords];
+    const knownPositions: number[] = [];
+    for (let i = 0; i < layout.words.length; i += 1) {
+      const word = layout.words[i];
+      if (word === null) continue;
+      base[i] = word;
+      knownPositions.push(i);
+    }
+
+    // Начало заполнения выводится из известной длины подписи: длина сегмента
+    // известна, поэтому вариантов немного, и отбирает их Reed-Solomon.
+    const starts = tailCounts
+      .map((count) => knownCount + count)
+      .filter((start) => start <= si.dataCapacity)
+      .sort(
+        (a, b) =>
+          paddingScore(codewords, si.dataCapacity, b) -
+          paddingScore(codewords, si.dataCapacity, a),
+      );
+
+    for (const start of starts) {
+      // Заполнение символа известно точно — подставляем и защищаем.
+      const trial = [...base];
+      const fill = padCodewords(new Array(start).fill(0), si.dataCapacity).slice(start);
+      for (let i = 0; i < fill.length; i += 1) trial[start + i] = fill[i];
+      const protectedWords = [...knownPositions];
+      for (let i = start; i < si.dataCapacity; i += 1) protectedWords.push(i);
+
+      // Стирания: ключ подписи (его значение неизвестно) и слова подписи,
+      // не похожие на Base64, плюс наименее уверенные по картинке.
+      const certain: number[] = [];
+      for (let i = 0; i < knownCount; i += 1) {
+        if (layout.words[i] === null) certain.push(i);
+      }
+      for (let i = knownCount; i < start; i += 1) {
+        if (!base64.has(trial[i])) certain.push(i);
+      }
+      const uncertain = ranking.filter(
+        (word) => !protectedWords.includes(word) && !certain.includes(word),
+      );
+      worstTail = Math.max(worstTail, certain.length);
+
+      for (const extra of [0, 2, 4, 6, 8, 12, 16, 20, 24, 28, 32, 36, 40]) {
+        const erased = [...certain, ...uncertain.slice(0, extra)];
+        if (erased.length > 41) break;
+        const fixed = reedSolomonDecodeWithErasures(trial, si, erased, protectedWords);
+        if (!fixed) continue;
+        const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
+        if (!decoded) continue;
+        const found = contentProblems(decoded.text, hints);
+        if (found.length) {
+          if (!problems.length) problems.push(...found);
+          continue;
+        }
+        return {
+          code: {
+            text: decoded.text,
+            gs1: decoded.gs1,
+            errors: fixed.errors,
+            size,
+            mode: 'structure',
+            confirmed: checkHints(decoded.text, hints),
+          },
+          problems: [],
+        };
+      }
+    }
+  }
+
+  if (!problems.length && worstTail > 35) {
+    problems.push(
+      `Крипто-хвост повреждён в ${worstTail} словах — подпись не восстановить. ` +
+        'Остальное содержимое можно сверить с этикеткой.',
+    );
+  }
+  return { code: null, problems };
+}
+
+/**
  * Пытается прочитать матрицу: сначала обычным декодированием, затем по
  * стёртым словам, затем с подсказками пользователя (GTIN/SN).
  */
@@ -693,7 +856,15 @@ function readMatrixWithHints(
 
   if (stage === 'structure') {
     if (!hints?.gtin) return { code: null, problems };
-    return recoverByStructure(codewords, si, size, hints);
+    // Сначала раскладка с точными длинами сегментов, затем — подбор длины хвоста.
+    const byLayout = recoverByLayout(codewords, si, size, hints, values);
+    if (byLayout.code) return byLayout;
+    const byStructure = recoverByStructure(codewords, si, size, hints);
+    if (byStructure.code) return byStructure;
+    return {
+      code: null,
+      problems: byLayout.problems.length ? byLayout.problems : byStructure.problems,
+    };
   }
 
   const suspects = suspectWords(codewords, si, values, size);

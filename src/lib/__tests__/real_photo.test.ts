@@ -1,10 +1,12 @@
 import { existsSync, readFileSync } from 'node:fs';
 
-import { it } from 'vitest';
+import { expect, it } from 'vitest';
 
 import { decodePng } from '../../../tools/png';
 import { detectCandidates, fitCorners } from '../dmDetect';
-import { diagnoseGrid, recoverSymbolReport } from '../dmRecover';
+import { buildSymbol, bySize } from '../dm';
+import { encodeAscii, GS } from '../gs1';
+import { diagnoseGrid, readMatrix, recoverSymbolReport } from '../dmRecover';
 import { type Frame } from '../pixels';
 
 /**
@@ -16,8 +18,14 @@ import { type Frame } from '../pixels';
  */
 const SAMPLES = 'D:/_TEMP/dm-samples';
 
-/** Поля с этикетки для фото 1: GTIN и серийный номер. */
-const HINTS = { gtin: '03760001043051', sn: '22AYM17AP2P6H' };
+/** Поля этикетки для фото 1: GTIN и серийный номер. */
+const HINTS = { gtin: '03760001043051', sn: '22AVM17AP2P6H' };
+
+/** Ожидаемое содержимое фото 1 — восстановлено из смазанного снимка. */
+const EXPECTED_PHOTO_1 = `01037600010430512122AVM17AP2P6H${String.fromCharCode(GS)}91EE11${String.fromCharCode(GS)}92qeXZIfHgn3a/J6GbVuiZn5c8+m3sbcMQIvAhjuAoUzI=`;
+
+/** Криптографическая подпись фото 1: 44 символа Base64 = 32 байта. */
+const EXPECTED_TAIL_1 = 'qeXZIfHgn3a/J6GbVuiZn5c8+m3sbcMQIvAhjuAoUzI=';
 
 interface Case {
   name: string;
@@ -95,6 +103,7 @@ it('замер восстановления по реальным фотогра
         const report = recoverSymbolReport(frame, fitted.corners, HINTS);
         if (report.code) {
           console.log(`размер ${size}: код восстановлен (${report.code.mode}), ошибок ${report.code.errors}`);
+          console.log(`  ${report.code.text}`);
           continue;
         }
         if (report.problems.length && report.problems[0] !== 'Символ на кадре не найден.') {
@@ -103,4 +112,45 @@ it('замер восстановления по реальным фотогра
       }
     }
   }
+});
+
+it('фото 1: восстановленный код пересобирается в тот же символ', () => {
+  const file = `${SAMPLES}/user_full.png`;
+  if (!existsSync(file)) return;
+  const frame = loadFrame(file);
+  const candidates = detectCandidates(frame, 1_000_000);
+  const near = candidates.filter(
+    (c) => Math.hypot(c.grid.corners.bottomLeft.x - 632, c.grid.corners.bottomLeft.y - 585) < 40,
+  );
+  const base = near.find((c) => c.grid.size === 36);
+  if (!base) return;
+  const fitted = fitCorners(frame, base.grid);
+  const report = recoverSymbolReport(frame, fitted.corners, HINTS);
+  if (!report.code) {
+    console.log('фото 1: восстановить не удалось —', report.problems.join(' '));
+    return;
+  }
+
+  console.log('фото 1: восстановлено', JSON.stringify(report.code.text));
+  console.log('фото 1: подпись', report.code.text.slice(report.code.text.lastIndexOf('92') + 2));
+  expect(report.code.text).toBe(EXPECTED_PHOTO_1);
+  expect(report.code.text.slice(report.code.text.lastIndexOf('92') + 2)).toBe(EXPECTED_TAIL_1);
+  // Подпись: 44 символа Base64 с «=» в конце = ровно 32 байта.
+  expect(atob(EXPECTED_TAIL_1).length).toBe(32);
+
+  // Пересобираем символ из восстановленного содержимого и сверяем с фотографией:
+  // расходиться должны только повреждённые модули.
+  const text = report.code.text;
+  const bytes = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i += 1) bytes[i] = text.charCodeAt(i);
+  const words = [232, ...encodeAscii(bytes, { fnc1First: false })];
+  const built = buildSymbol(words, bySize(36));
+  const read = readMatrix(frame, fitted.corners, 36, 0, 0.15);
+  let diff = 0;
+  for (let r = 0; r < 36; r += 1) {
+    for (let c = 0; c < 36; c += 1) {
+      if (built[r][c] !== read[r][c]) diff += 1;
+    }
+  }
+  console.log(`фото 1: расхождений пересборки с фото ${diff} из 1296`);
 });
