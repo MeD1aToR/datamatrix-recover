@@ -31,7 +31,7 @@ import { checkContent } from './gs1Check';
 import { encodeAscii } from './gs1';
 import { luma, otsu, pointAt, project, sampleAt, type Frame, type Point, type SymbolCorners } from './pixels';
 import { reedSolomonDecode, reedSolomonDecodeWithErasures } from './rs';
-import { moduleProbabilities, softDecode } from './dmSoft';
+import { erasureOrder, moduleProbabilities, softDecode, wordConfidences } from './dmSoft';
 
 export type { Frame, Point, SymbolCorners };
 export { wordModulesOf };
@@ -583,56 +583,6 @@ function isJunkByte(value: number): boolean {
 }
 
 /**
- * Разброс яркости вокруг модуля (кольцо радиуса 2 модуля).
- * В повреждённом месте модули сливаются: разброс падает.
- */
-function localRange(values: Float64Array, size: number, row: number, col: number): number {
-  let min = 255;
-  let max = 0;
-  for (let dr = -2; dr <= 2; dr += 1) {
-    for (let dc = -2; dc <= 2; dc += 1) {
-      if (Math.max(Math.abs(dr), Math.abs(dc)) !== 2) continue;
-      const rr = row + dr;
-      const cc = col + dc;
-      if (rr < 0 || cc < 0 || rr >= size || cc >= size) continue;
-      const value = values[rr * size + cc];
-      if (value < min) min = value;
-      if (value > max) max = value;
-    }
-  }
-  return max - min;
-}
-
-/**
- * Оценивает кодовые слова по картинке, а не по значениям байт: в крипто-хвосте
- * байты выглядят случайными, и по ним почти каждое слово кажется подозрительным.
- * Уверенность модуля — запас от порога плюс разброс яркости вокруг него.
- */
-export function damagedWords(
-  si: SymbolInfo,
-  values: Float64Array,
-  size: number,
-  threshold: number,
-): number[] {
-  const modules = wordModulesOf(si);
-  const scored: { index: number; weakness: number }[] = [];
-  for (let w = 0; w < modules.length; w += 1) {
-    const group = modules[w];
-    if (!group) continue;
-    let weakness = Infinity;
-    for (const [row, col] of group) {
-      const margin = Math.abs(values[row * size + col] - threshold);
-      const spread = localRange(values, size, row, col);
-      const score = margin + spread;
-      if (score < weakness) weakness = score;
-    }
-    scored.push({ index: w, weakness });
-  }
-  scored.sort((a, b) => a.weakness - b.weakness);
-  return scored.map((s) => s.index);
-}
-
-/**
  * Оценивает кодовые слова: чем больше признаков повреждения, тем выше оценка.
  * Учитываем мусорные байты, размытые модули и выбросы яркости (грязь, блик).
  */
@@ -831,7 +781,10 @@ function recoverByLayout(
   values: Float64Array,
 ): { code: RecoveredCode | null; problems: string[] } {
   const problems: string[] = [];
-  const ranking = damagedWords(si, values, size, otsu(values));
+  // Порядок стирания — по мягкой уверенности слов: сначала те, где ошибка
+  // вероятнее всего.
+  const probs = moduleProbabilities(values, size, otsu(values));
+  const ranking = erasureOrder(wordConfidences(si, probs, size));
   const base64 = base64Codewords();
   /** Подпись: 44 символа Base64 (32 байта) или 88 (64 байта). */
   const tailCounts = [...tailWordCounts(44), ...tailWordCounts(88)].sort((a, b) => b - a);
