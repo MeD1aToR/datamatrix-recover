@@ -1,0 +1,125 @@
+/**
+ * Чтение Data Matrix через zxing-cpp (WASM). wasm лежит рядом с приложением
+ * (public/wasm), а не на CDN — сканер работает без внешних запросов.
+ */
+
+import {
+  prepareZXingModule,
+  readBarcodes,
+  type ReadResult,
+  type ReaderOptions,
+} from 'zxing-wasm/reader';
+
+let prepared = false;
+
+/** Настраивает загрузку wasm из public/wasm. Вызывается один раз. */
+export function prepareScanner(): void {
+  if (prepared) return;
+  prepared = true;
+  prepareZXingModule({
+    overrides: {
+      locateFile: (path: string, prefix: string) => {
+        if (path.endsWith('.wasm')) {
+          return new URL('wasm/zxing_reader.wasm', document.baseURI).href;
+        }
+        return prefix + path;
+      },
+    },
+  });
+}
+
+export type BinarizerName = 'LocalAverage' | 'GlobalHistogram' | 'FixedThreshold' | 'BoolCast';
+
+export interface ScanOptions {
+  /** Подпись варианта чтения — показывается в интерфейсе. */
+  label?: string;
+  binarizer?: BinarizerName;
+  tryHarder?: boolean;
+  tryRotate?: boolean;
+  tryInvert?: boolean;
+  tryDenoise?: boolean;
+  textMode?: 'Plain' | 'HRI' | 'Escaped' | 'Hex';
+  maxNumberOfSymbols?: number;
+}
+
+/** Базовая опция чтения: только Data Matrix, все ориентации, инверсия. */
+export function baseReaderOptions(options: ScanOptions = {}): ReaderOptions {
+  return {
+    formats: ['DataMatrix'],
+    binarizer: options.binarizer ?? 'LocalAverage',
+    tryHarder: options.tryHarder ?? true,
+    tryRotate: options.tryRotate ?? true,
+    tryInvert: options.tryInvert ?? true,
+    tryDenoise: options.tryDenoise ?? false,
+    textMode: options.textMode ?? 'Plain',
+    maxNumberOfSymbols: options.maxNumberOfSymbols ?? 1,
+  };
+}
+
+/** Читает Data Matrix из ImageData. */
+export async function readDataMatrix(
+  imageData: ImageData,
+  options: ScanOptions = {},
+): Promise<ReadResult[]> {
+  prepareScanner();
+  return readBarcodes(imageData, baseReaderOptions(options));
+}
+
+/** Читает Data Matrix из Blob (файл из галереи). */
+export async function readDataMatrixFromBlob(
+  blob: Blob,
+  options: ScanOptions = {},
+): Promise<ReadResult[]> {
+  prepareScanner();
+  return readBarcodes(blob, baseReaderOptions(options));
+}
+
+/** Успешный результат чтения: без ошибок декодирования. */
+export function isDecoded(result: ReadResult): boolean {
+  return !result.error && result.format === 'DataMatrix';
+}
+
+/**
+ * ]d2 — GS1-режим (FNC1 в первой позиции). ]d0 — обычный Data Matrix без FNC1:
+ * читается как текст, GS1-валидатор его отвергнет. ]d7 / ]d8 — DMRE.
+ */
+export function isGs1(result: ReadResult): boolean {
+  return result.symbologyIdentifier === ']d2' || result.symbologyIdentifier === ']d8';
+}
+
+export interface ScanAttempt {
+  /** Название варианта чтения — для показа в интерфейсе. */
+  label: string;
+  results: ReadResult[];
+  /** Текст ошибки, если попытка завершилась исключением. */
+  error?: string;
+}
+
+/** Попытки чтения разными бинаризаторами; на первом успешном останавливаемся. */
+export async function readWithFallbacks(
+  imageData: ImageData,
+  attempts: ScanOptions[] = defaultAttempts(),
+): Promise<ScanAttempt[]> {
+  const out: ScanAttempt[] = [];
+  for (const attempt of attempts) {
+    try {
+      const results = await readDataMatrix(imageData, attempt);
+      out.push({ label: attempt.label ?? 'по умолчанию', results });
+      if (results.some(isDecoded)) break;
+    } catch (error) {
+      out.push({ label: attempt.label ?? 'по умолчанию', results: [], error: String(error) });
+    }
+  }
+  return out;
+}
+
+/** Стандартная цепочка попыток: от простого к сложному. */
+export function defaultAttempts(): (ScanOptions & { label: string })[] {
+  return [
+    { label: 'LocalAverage', binarizer: 'LocalAverage', tryDenoise: false },
+    { label: 'GlobalHistogram', binarizer: 'GlobalHistogram', tryDenoise: false },
+    { label: 'LocalAverage + денойз', binarizer: 'LocalAverage', tryDenoise: true },
+    { label: 'FixedThreshold', binarizer: 'FixedThreshold', tryDenoise: false },
+    { label: 'BoolCast', binarizer: 'BoolCast', tryDenoise: false },
+  ];
+}

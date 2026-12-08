@@ -1,0 +1,17 @@
+node_modules
+dist
+dist-ssr
+.vite
+*.local
+
+# wasm копируется скриптом scripts/copy-wasm.mjs при сборке
+public/wasm
+
+# Python
+__pycache__
+*.pyc
+
+.DS_Store
+.idea
+.vscode/*
+!.vscode/extensions.json
