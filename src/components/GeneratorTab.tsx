@@ -72,6 +72,8 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
   const [encodeMode, setEncodeMode] = useState<EncodeMode>('ascii');
   const [separator, setSeparator] = useState<SeparatorMode>('gs');
   const [printerDpi, setPrinterDpi] = useState(203);
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
 
   const { result, error } = useMemo<{ result: BuildResult | null; error: string | null }>(() => {
     if (!input.trim()) return { result: null, error: null };
@@ -96,8 +98,17 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
 
   const exportPng = async () => {
     if (!result) return;
-    const blob = await matrixToPngBlob(result.matrix, { moduleMm, quiet: 4, dpi: 600 });
-    downloadBlob(blob, `${fileBase}_${result.size}x${result.size}_${moduleMm}mm.png`);
+    setExportError(null);
+    setExporting(true);
+    try {
+      const blob = await matrixToPngBlob(result.matrix, { moduleMm, quiet: 4, dpi: 600 });
+      if (!blob || blob.size === 0) throw new Error('пустой файл');
+      downloadBlob(blob, `${fileBase}_${result.size}x${result.size}_${moduleMm}mm.png`);
+    } catch (e) {
+      setExportError(`PNG не сохранён: ${(e as Error).message}`);
+    } finally {
+      setExporting(false);
+    }
   };
 
   const exportSvg = () => {
@@ -157,8 +168,8 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
               </span>
             </div>
             <div className="button-row" style={{ marginTop: 12 }}>
-              <button className="btn primary" onClick={() => void exportPng()}>
-                PNG
+              <button className="btn primary" disabled={exporting} onClick={() => void exportPng()}>
+                {exporting ? 'PNG…' : 'PNG'}
               </button>
               <button className="btn" onClick={exportSvg}>
                 SVG
@@ -170,6 +181,11 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
                 ZPL
               </button>
             </div>
+            {exportError && (
+              <div className="notice danger" style={{ marginTop: 10 }}>
+                {exportError}
+              </div>
+            )}
           </>
         ) : (
           <p className="hint">Введите содержимое кода — символ появится здесь.</p>

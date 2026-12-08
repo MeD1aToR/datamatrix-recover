@@ -1,4 +1,6 @@
-/** Рендер символа Data Matrix: SVG, PNG (canvas), PDF (вектор, без зависимостей). */
+/** Рендер символа Data Matrix: SVG, PNG (без canvas), PDF (вектор, без зависимостей). */
+
+import { encodePngCompressed } from './png';
 
 export interface RenderOptions {
   /** Размер модуля в мм (для векторных форматов). */
@@ -20,7 +22,6 @@ export interface RenderOptions {
 }
 
 const MM_TO_PT = 72 / 25.4;
-const MM_TO_IN = 1 / 25.4;
 
 export interface Run {
   row: number;
@@ -95,40 +96,41 @@ function escapeXml(value: string): string {
 
 // -------------------------------------------------------------------------- PNG
 
-export function matrixToCanvas(matrix: number[][], options: RenderOptions = {}): HTMLCanvasElement {
+/** Пикселей на модуль: из размера модуля в мм и разрешения. */
+export function modulePixelSize(options: RenderOptions = {}): number {
+  if (options.modulePx) return Math.max(1, Math.round(options.modulePx));
   const moduleMm = options.moduleMm ?? 0.5;
   const dpi = options.dpi ?? 600;
+  // мм -> дюймы -> пиксели: moduleMm * dpi / 25.4.
+  return Math.max(1, Math.round((moduleMm * dpi) / 25.4));
+}
+
+/**
+ * PNG без canvas: символ рисуется в серый буфер, кодируется вручную.
+ * Так картинка не упирается в лимиты canvas, а в файл пишется физическое
+ * разрешение — печать «по размеру» выходит правильных миллиметров.
+ */
+export async function matrixToPngBlob(matrix: number[][], options: RenderOptions = {}): Promise<Blob> {
+  const modulePx = modulePixelSize(options);
   const quiet = options.quiet ?? 4;
-  const modulePx = options.modulePx ?? Math.max(1, Math.round((moduleMm * dpi) / MM_TO_IN));
   const n = matrix.length;
   const side = (n + 2 * quiet) * modulePx;
-
-  const canvas = document.createElement('canvas');
-  canvas.width = side;
-  canvas.height = side;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('2D-контекст недоступен');
-  ctx.fillStyle = options.background ?? '#ffffff';
-  ctx.fillRect(0, 0, side, side);
-  ctx.fillStyle = options.foreground ?? '#000000';
+  const gray = new Uint8Array(side * side).fill(255);
   for (const run of matrixRuns(matrix)) {
-    ctx.fillRect((run.col + quiet) * modulePx, (run.row + quiet) * modulePx, run.length * modulePx, modulePx);
+    const y0 = (run.row + quiet) * modulePx;
+    const x0 = (run.col + quiet) * modulePx;
+    for (let y = y0; y < y0 + modulePx; y += 1) {
+      gray.fill(0, y * side + x0, y * side + x0 + run.length * modulePx);
+    }
   }
-  return canvas;
-}
-
-export async function matrixToPngBlob(matrix: number[][], options: RenderOptions = {}): Promise<Blob> {
-  const canvas = matrixToCanvas(matrix, options);
-  return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (blob) resolve(blob);
-      else reject(new Error('не удалось сохранить PNG'));
-    }, 'image/png');
+  const dpi = options.dpi ?? 600;
+  const bytes = await encodePngCompressed({
+    width: side,
+    height: side,
+    ppm: Math.round(dpi / 0.0254),
+    gray,
   });
-}
-
-export function matrixToDataUrl(matrix: number[][], options: RenderOptions = {}): string {
-  return matrixToCanvas(matrix, options).toDataURL('image/png');
+  return new Blob([bytes as BlobPart], { type: 'image/png' });
 }
 
 // -------------------------------------------------------------------------- PDF
