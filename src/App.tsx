@@ -4,6 +4,7 @@ import GeneratorTab from './components/GeneratorTab';
 import ParseView from './components/ParseView';
 import ScannerTab, { type ScannedCode } from './components/ScannerTab';
 import { analyze } from './lib/analyze';
+import { APP_VERSION } from './version';
 
 type Tab = 'scan' | 'parse' | 'generate';
 
@@ -80,8 +81,9 @@ export default function App() {
       </main>
 
       <footer className="app-footer">
-        Всё считается на устройстве: данные никуда не отправляются. Разбор и генерация — по
-        стандартам GS1 и ISO/IEC 16022.
+        <p>Всё считается на устройстве: данные никуда не отправляются. Разбор и генерация — по
+        стандартам GS1 и ISO/IEC 16022.</p>
+        <p className="app-version">v{APP_VERSION}</p>
       </footer>
     </>
   );

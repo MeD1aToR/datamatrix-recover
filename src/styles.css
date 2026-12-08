@@ -543,6 +543,16 @@ label.field > span {
   padding: 6px 16px calc(20px + env(safe-area-inset-bottom));
 }
 
+.app-footer p {
+  margin: 0;
+}
+
+.app-version {
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.75;
+}
+
 @media (min-width: 720px) {
   .app-main {
     padding: 20px 20px 40px;

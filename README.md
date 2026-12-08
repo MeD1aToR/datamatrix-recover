@@ -7,6 +7,9 @@ SPA для сканирования, разбора и генерации код
 
 Сайт: **https://dm.forquest.ru**
 
+Версия приложения показана в подвале страницы и хранится в `package.json` — это один
+источник правды.
+
 ---
 
 ## Что умеет
@@ -74,7 +77,7 @@ node --experimental-strip-types tools/render_symbol.ts out.png
 ```bash
 npm install
 npm run dev        # http://localhost:5173
-npm test           # 56 тестов
+npm test           # 58 тестов
 npm run build      # сборка в dist/
 ```
 
