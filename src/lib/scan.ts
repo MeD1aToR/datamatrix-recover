@@ -156,6 +156,8 @@ export async function recoverFromPositions(
   hints?: RecoveryHints,
 ): Promise<RecoveryOutcome> {
   const problems: string[] = [];
+  /** Частичный результат: известная часть подтверждена, подпись — нет. */
+  let partial: RecoveredResult | null = null;
   for (const item of positions) {
     const frame = {
       data: item.imageData.data,
@@ -164,27 +166,29 @@ export async function recoverFromPositions(
     };
     const recovered = recoverSymbolReport(frame, item.position, hints);
     if (recovered.code) {
-      return {
-        result: {
-          text: recovered.code.text,
-          gs1: recovered.code.gs1,
-          mode: recovered.code.mode,
-          errors: recovered.code.errors,
-          size: recovered.code.size,
-          confirmed: recovered.code.confirmed,
-          partial: recovered.code.partial,
-          note: recovered.code.note,
-        },
-        problems: [],
+      const result: RecoveredResult = {
+        text: recovered.code.text,
+        gs1: recovered.code.gs1,
+        mode: recovered.code.mode,
+        errors: recovered.code.errors,
+        size: recovered.code.size,
+        confirmed: recovered.code.confirmed,
+        partial: recovered.code.partial,
+        note: recovered.code.note,
       };
+      // Частичный результат не прерывает поиск: на другой позиции символ
+      // может прочитаться целиком.
+      if (recovered.code.partial) {
+        if (!partial) partial = result;
+        continue;
+      }
+      return { result, problems: [] };
     }
     if (recovered.problems.length && !problems.length) problems.push(...recovered.problems);
   }
   return {
-    result: null,
-    problems: problems.length
-      ? problems
-      : ['Восстановить не удалось: повреждений слишком много или код на кадре не найден.'],
+    result: partial,
+    problems: partial ? [] : problems.length ? problems : [],
   };
 }
 
@@ -202,6 +206,8 @@ export async function recoverByOwnDetector(
   hints?: RecoveryHints,
 ): Promise<RecoveryOutcome> {
   const problems: string[] = [];
+  /** Частичный результат: известная часть подтверждена, подпись — нет. */
+  let partial: RecoveredResult | null = null;
   for (const item of frames) {
     const frame = {
       data: item.imageData.data,
@@ -210,28 +216,27 @@ export async function recoverByOwnDetector(
     };
     const found = recoverFromDetector(frame, hints);
     if (found.code) {
-      return {
-        result: {
-          text: found.code.text,
-          gs1: found.code.gs1,
-          mode: found.code.mode,
-          errors: found.code.errors,
-          size: found.code.size,
-          confirmed: found.code.confirmed,
-          partial: found.code.partial,
-          note: found.code.note,
-        },
-        problems: [],
+      const result: RecoveredResult = {
+        text: found.code.text,
+        gs1: found.code.gs1,
+        mode: found.code.mode,
+        errors: found.code.errors,
+        size: found.code.size,
+        confirmed: found.code.confirmed,
+        partial: found.code.partial,
+        note: found.code.note,
       };
+      // Частичный результат не прерывает поиск: на другом кадре символ
+      // может прочитаться целиком.
+      if (found.code.partial) {
+        if (!partial) partial = result;
+        continue;
+      }
+      return { result, problems: [] };
     }
     if (found.problems.length && !problems.length) problems.push(...found.problems);
   }
-  return {
-    result: null,
-    problems: problems.length
-      ? problems
-      : ['Восстановить не удалось: повреждений слишком много или код на кадре не найден.'],
-  };
+  return { result: partial, problems: partial ? [] : problems };
 }
 
 /**
@@ -250,6 +255,8 @@ export async function recoverDataMatrix(
   const binarizers: BinarizerName[] = ['LocalAverage', 'GlobalHistogram', 'FixedThreshold'];
   const problems: string[] = [];
   const positions: { position: SymbolCorners; imageData: ImageData }[] = [];
+  /** Частичный результат: известная часть подтверждена, подпись — нет. */
+  let partial: RecoveredResult | null = null;
 
   for (const binarizer of binarizers) {
     const results = await readBarcodes(imageData, baseReaderOptions({ binarizer, returnErrors: true }));
@@ -259,9 +266,14 @@ export async function recoverDataMatrix(
     }
   }
 
+  // Частичный результат не завершает поиск: полное восстановление важнее,
+  // поэтому следующий путь всё равно пробуется.
   if (positions.length) {
     const byPositions = await recoverFromPositions(positions, hints);
-    if (byPositions.result) return { ...byPositions, ms: Date.now() - started };
+    if (byPositions.result) {
+      if (!byPositions.result.partial) return { ...byPositions, ms: Date.now() - started };
+      if (!partial) partial = byPositions.result;
+    }
     if (byPositions.problems.length && !problems.length) problems.push(...byPositions.problems);
   }
 
@@ -270,15 +282,20 @@ export async function recoverDataMatrix(
   // подсказок — тогда отбор гипотез идёт по структуре символа.
   {
     const found = await recoverByOwnDetector([{ label: 'кадр', imageData }], hints);
-    if (found.result) return { ...found, ms: Date.now() - started };
+    if (found.result) {
+      if (!found.result.partial) return { ...found, ms: Date.now() - started };
+      if (!partial) partial = found.result;
+    }
     if (found.problems.length && !problems.length) problems.push(...found.problems);
   }
 
   return {
-    result: null,
-    problems: problems.length
-      ? problems
-      : ['Восстановить не удалось: повреждений слишком много или код на кадре не найден.'],
+    result: partial,
+    problems: partial
+      ? []
+      : problems.length
+        ? problems
+        : ['Восстановить не удалось: повреждений слишком много или код на кадре не найден.'],
     ms: Date.now() - started,
   };
 }

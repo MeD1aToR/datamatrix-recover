@@ -162,11 +162,17 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
 
       // Обычное чтение не вышло — пробуем исправить ошибки по введённым значениям.
       const hintValues = hints();
+      /** Частичный результат: известная часть подтверждена, подпись — нет. */
+      let partial: RecoveredResult | null = null;
       if (hintValues.gtin && positions.length) {
         const byPositions = await recoverFromPositions(positions, hintValues);
         if (byPositions.result) {
-          onCode(toRecoveredCode(byPositions.result, 'file'));
-          return;
+          // Частичный результат не завершает поиск: ниже идёт путь с детектором.
+          if (!byPositions.result.partial) {
+            onCode(toRecoveredCode(byPositions.result, 'file'));
+            return;
+          }
+          partial = byPositions.result;
         }
       }
       // zxing символ не нашёл — ищем своим детектором. На бинарном кадре
@@ -179,10 +185,21 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         ];
         const byDetector = await recoverByOwnDetector(forDetector, hintValues);
         if (byDetector.result) {
-          onCode(toRecoveredCode(byDetector.result, 'file'));
-          return;
+          if (!byDetector.result.partial) {
+            onCode(toRecoveredCode(byDetector.result, 'file'));
+            return;
+          }
+          if (!partial) partial = byDetector.result;
         }
-        setRecoveryNote(`Восстановить не удалось: ${byDetector.problems[0]}`);
+        if (!partial) {
+          setRecoveryNote(
+            `Восстановить не удалось: ${byDetector.problems[0] ?? 'повреждений слишком много'}`,
+          );
+        }
+      }
+      if (partial) {
+        onCode(toRecoveredCode(partial, 'file'));
+        return;
       }
 
       setPhotoError(

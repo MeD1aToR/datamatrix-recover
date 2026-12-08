@@ -187,7 +187,7 @@ it('фото 4: при повреждённом снимке подтвержд�
   if (!existsSync(PHOTO_4)) return;
   const frame = loadFrame(PHOTO_4);
   const started = Date.now();
-  const report = recoverFromDetector(frame, HINTS_4, { attempts: 6, budgetMs: 4000, totalMs: 15000 });
+  const report = recoverFromDetector(frame, HINTS_4, { attempts: 6, budgetMs: 4000, totalMs: 9000 });
   expect(report.code, `фото 4: ${report.problems.join(' ')}`).not.toBeNull();
   console.log(
     `фото 4: восстановлено за ${Date.now() - started} мс (${report.code!.mode}, частично: ${

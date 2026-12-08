@@ -226,7 +226,8 @@ export function recoverPipeline(
   //    итеративное уточнение по снимку. Сюда доходит код, у которого хвост
   //    повреждён частично: целиком стёртый хвост уже не вычитывается по ECC,
   //    а вот частично повреждённый — вычитывается.
-  const bySoft = tryStage('soft', topPerSize(candidates));
+  //    Стадия дорогая, поэтому берём только лучшие сетки.
+  const bySoft = tryStage('soft', topPerSize(candidates, 2, 6));
   if (bySoft.code) return { ...bySoft, stages, ms: Date.now() - startedAt };
 
   // Частичное восстановление — известная часть кода подтверждена.
@@ -286,6 +287,8 @@ export function recoverFromDetector(
   const { attempts = 6, sizes = SIZE_PRIORITY, budgetMs = 1200, totalMs = 9000 } = options;
   const problems: string[] = [];
   let tried = 0;
+  /** Частичный результат: известная часть подтверждена, подпись — нет. */
+  let partialFound: RecoveredCode | null = null;
   const startedAt = Date.now();
 
   const groups = detectCandidatesBySize(frame, sizes, { budgetMs });
@@ -328,9 +331,17 @@ export function recoverFromDetector(
         score: candidate.score,
       });
       const report = recoverSymbolReport(frame, precise.corners, hints);
-      if (report.code) return { code: report.code, problems: [], tried };
+      if (report.code) {
+        // Частичный результат не прерывает поиск: подпись могла восстановиться
+        // на другой гипотезе, а полное восстановление важнее.
+        if (report.code.partial) {
+          if (!partialFound) partialFound = report.code;
+          continue;
+        }
+        return { code: report.code, problems: [], tried };
+      }
       if (report.problems.length && !problems.length) problems.push(...report.problems);
     }
   }
-  return { code: null, problems, tried };
+  return { code: partialFound, problems: partialFound ? [] : problems, tried };
 }
