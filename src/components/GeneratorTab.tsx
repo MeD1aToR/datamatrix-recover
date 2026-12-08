@@ -126,6 +126,57 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
   return (
     <>
       <div className="card">
+        <h2>Результат</h2>
+        {result ? (
+          <>
+            <div className="preview" dangerouslySetInnerHTML={{ __html: svgMarkup }} />
+            <div className="kv" style={{ marginTop: 10 }}>
+              <span>Символ</span>
+              <span>
+                {symbolWidth(bySize(result.size))}×{symbolHeight(bySize(result.size))} модулей
+              </span>
+            </div>
+            <div className="kv">
+              <span>Режим</span>
+              <span>GS1 (FNC1 в первой позиции) · ]d2</span>
+            </div>
+            <div className="kv">
+              <span>Кодирование</span>
+              <span>{result.modeName}</span>
+            </div>
+            <div className="kv">
+              <span>Данные</span>
+              <span>
+                {result.dataBytes} байт → {result.codewordCount} кодовых слов
+              </span>
+            </div>
+            <div className="kv">
+              <span>Физический размер</span>
+              <span>
+                {((result.size + 8) * moduleMm).toFixed(1)}×{((result.size + 8) * moduleMm).toFixed(1)} мм
+              </span>
+            </div>
+            <div className="button-row" style={{ marginTop: 12 }}>
+              <button className="btn primary" onClick={() => void exportPng()}>
+                PNG
+              </button>
+              <button className="btn" onClick={exportSvg}>
+                SVG
+              </button>
+              <button className="btn" onClick={exportPdf}>
+                PDF
+              </button>
+              <button className="btn" onClick={exportZpl}>
+                ZPL
+              </button>
+            </div>
+          </>
+        ) : (
+          <p className="hint">Введите содержимое кода — символ появится здесь.</p>
+        )}
+      </div>
+
+      <div className="card">
         <h2>Что кодируем</h2>
         <div className="chip-row" style={{ marginBottom: 10 }}>
           <button
@@ -274,57 +325,6 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
             ))}
           </div>
         </label>
-      </div>
-
-      <div className="card">
-        <h2>Результат</h2>
-        {result ? (
-          <>
-            <div className="preview" dangerouslySetInnerHTML={{ __html: svgMarkup }} />
-            <div className="kv" style={{ marginTop: 10 }}>
-              <span>Символ</span>
-              <span>
-                {symbolWidth(bySize(result.size))}×{symbolHeight(bySize(result.size))} модулей
-              </span>
-            </div>
-            <div className="kv">
-              <span>Режим</span>
-              <span>GS1 (FNC1 в первой позиции) · ]d2</span>
-            </div>
-            <div className="kv">
-              <span>Кодирование</span>
-              <span>{result.modeName}</span>
-            </div>
-            <div className="kv">
-              <span>Данные</span>
-              <span>
-                {result.dataBytes} байт → {result.codewordCount} кодовых слов
-              </span>
-            </div>
-            <div className="kv">
-              <span>Физический размер</span>
-              <span>
-                {((result.size + 8) * moduleMm).toFixed(1)}×{((result.size + 8) * moduleMm).toFixed(1)} мм
-              </span>
-            </div>
-            <div className="button-row" style={{ marginTop: 12 }}>
-              <button className="btn primary" onClick={() => void exportPng()}>
-                PNG
-              </button>
-              <button className="btn" onClick={exportSvg}>
-                SVG
-              </button>
-              <button className="btn" onClick={exportPdf}>
-                PDF
-              </button>
-              <button className="btn" onClick={exportZpl}>
-                ZPL
-              </button>
-            </div>
-          </>
-        ) : (
-          <p className="hint">Введите содержимое кода — символ появится здесь.</p>
-        )}
       </div>
 
       <div className="card">
