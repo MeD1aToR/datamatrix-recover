@@ -23,11 +23,12 @@ import {
   wordModulesOf,
   type SymbolInfo,
 } from './dm';
+import { contentProblems } from './dmContent';
+import { recoverByContext } from './dmContext';
 import { decodeHighLevel } from './dmDecode';
 import { base64Codewords, layoutVariants, paddingConsistent, paddingScore, tailWordCounts } from './dmLayout';
 import { scoreStructure, structureCells } from './dmScore';
 import { encodeHighLevel } from './dmEncode';
-import { checkContent } from './gs1Check';
 import { encodeAscii } from './gs1';
 import { luma, otsu, pointAt, project, sampleAt, type Frame, type Point, type SymbolCorners } from './pixels';
 import { reedSolomonDecode, reedSolomonDecodeWithErasures } from './rs';
@@ -293,33 +294,6 @@ function matchPrefix(
   return best;
 }
 
-/** Текст без управляющих символов — похож на настоящее содержимое кода. */
-function looksValid(text: string): boolean {
-  if (!text.length) return false;
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code === 0x1d) continue;
-    if (code < 32 || code > 126) return false;
-  }
-  return true;
-}
-
-/**
- * Проблемы содержимого восстановленного кода (пусто — всё сходится).
- * Используется и для отчёта пользователю: почему код не принят.
- */
-function contentProblems(text: string, hints?: RecoveryHints): string[] {
-  if (!looksValid(text) || text.length < 4) {
-    return ['Содержимое кода нечитаемо: есть непечатные символы.'];
-  }
-  return checkContent(text, {
-    gtin: hints?.gtin,
-    sn: hints?.sn,
-    dateMade: hints?.dateMade,
-    dateExp: hints?.dateExp,
-  }).problems;
-}
-
 /**
  * Подтвердилась ли известная часть кода: GTIN или серийный номер
  * с этикетки найдены в восстановленном тексте.
@@ -476,7 +450,7 @@ function decodeMatrix(
  * Варианты отличаются составом и порядком полей: код на фото может
  * содержать (10) до или после (21).
  */
-function knownPrefixVariants(hints: RecoveryHints): number[][] {
+export function knownPrefixVariants(hints: RecoveryHints): number[][] {
   const gtin = hints.gtin?.replace(/\D/g, '') ?? '';
   if (gtin.length < 8) return [];
   const sn = hints.sn?.trim() ?? '';
@@ -1000,15 +974,22 @@ export function readMatrixWithHints(
 
   if (stage === 'structure') {
     if (!hints?.gtin) return { code: null, problems };
-    // Сначала раскладка с точными длинами сегментов, затем — подбор длины хвоста.
-    const byLayout = recoverByLayout(codewords, si, size, hints, values);
-    if (byLayout.code) return byLayout;
-    const byStructure = recoverByStructure(codewords, si, size, hints);
-    if (byStructure.code) return byStructure;
-    return {
-      code: null,
-      problems: byLayout.problems.length ? byLayout.problems : byStructure.problems,
-    };
+    /** Частичный результат: известная часть подтверждена, подпись — нет. */
+    let partial: RecoveredCode | null = null;
+    // Сначала раскладка с точными длинами сегментов, затем — подбор длины хвоста,
+    // затем — подстановка известного контекста с мягкой оценкой повреждений.
+    const attempts = [
+      () => recoverByLayout(codewords, si, size, hints, values),
+      () => recoverByContext(codewords, si, size, hints, values),
+      () => recoverByStructure(codewords, si, size, hints),
+    ];
+    for (const attempt of attempts) {
+      const result = attempt();
+      if (result.code && !result.code.partial) return result;
+      if (result.code?.partial && !partial) partial = result.code;
+      if (result.problems.length && !problems.length) problems.push(...result.problems);
+    }
+    return { code: partial, problems: partial ? [] : problems };
   }
 
   if (stage === 'soft') {
