@@ -2,6 +2,8 @@ import { useState } from 'react';
 
 import { copyText } from '../lib/download';
 import { describeAi, formatElementString, type Analysis } from '../lib/analyze';
+import { chzAvailable } from '../lib/chz';
+import ChzCheck from './ChzCheck';
 
 interface ParseViewProps {
   analysis: Analysis;
@@ -76,6 +78,8 @@ export default function ParseView({ analysis, onGenerate, recovered, recovery }:
         <p className="hint">␟ — разделитель групп (GS, 0x1D).</p>
         <pre className="code-text">{elementString}</pre>
       </div>
+
+      {chzAvailable() && analysis.raw && <ChzCheck code={analysis.raw} />}
 
       <div className="card">
         <h2>Состав кода</h2>

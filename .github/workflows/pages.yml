@@ -17,6 +17,8 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # environment-секреты видны только job'ам, которые объявляют окружение.
+    environment: github-pages
     steps:
       - uses: actions/checkout@v4
 
@@ -27,6 +29,9 @@ jobs:
 
       - run: npm ci
       - run: npm run build
+        env:
+          # Адрес прокси к API «Честного знака» — секрет окружения, в коде его нет.
+          VITE_CHZ_PROXY_URL: ${{ secrets.VITE_CHZ_PROXY_URL }}
 
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
