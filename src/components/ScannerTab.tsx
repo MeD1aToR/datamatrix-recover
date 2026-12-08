@@ -162,16 +162,17 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
 
       // Обычное чтение не вышло — пробуем исправить ошибки по введённым значениям.
       const hintValues = hints();
-      if (hintValues.gtin) {
-        if (positions.length) {
-          const byPositions = await recoverFromPositions(positions, hintValues);
-          if (byPositions.result) {
-            onCode(toRecoveredCode(byPositions.result, 'file'));
-            return;
-          }
+      if (hintValues.gtin && positions.length) {
+        const byPositions = await recoverFromPositions(positions, hintValues);
+        if (byPositions.result) {
+          onCode(toRecoveredCode(byPositions.result, 'file'));
+          return;
         }
-        // zxing символ не нашёл — ищем своим детектором. На бинарном кадре
-        // (адаптивный порог) он видит символ заметно лучше, чем на оригинале.
+      }
+      // zxing символ не нашёл — ищем своим детектором. На бинарном кадре
+      // (адаптивный порог) он видит символ заметно лучше, чем на оригинале.
+      // Путь работает и без подсказок: отбор гипотез идёт по структуре.
+      {
         const forDetector = [
           ...variants.filter((v) => v.label.startsWith('адаптивный порог')),
           ...variants.filter((v) => !v.label.startsWith('адаптивный порог')),

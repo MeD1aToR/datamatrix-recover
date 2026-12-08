@@ -193,6 +193,9 @@ export async function recoverFromPositions(
  *
  * Порядок кадров важен: на бинарном кадре (адаптивный порог) детектор видит
  * символ заметно лучше, чем на размытом оригинале.
+ *
+ * Подсказки необязательны: без них отбор гипотез идёт по структуре символа,
+ * а восстановление — обычным чтением и стиранием стёртых слов.
  */
 export async function recoverByOwnDetector(
   frames: { label: string; imageData: ImageData }[],
@@ -200,7 +203,6 @@ export async function recoverByOwnDetector(
 ): Promise<RecoveryOutcome> {
   const problems: string[] = [];
   for (const item of frames) {
-    if (!hints?.gtin) break;
     const frame = {
       data: item.imageData.data,
       width: item.imageData.width,
@@ -264,8 +266,9 @@ export async function recoverDataMatrix(
   }
 
   // zxing символ не нашёл — а восстановлению нужны углы. Ищем символ своим
-  // детектором: он находит сетку и на замазанном коде.
-  if (hints?.gtin) {
+  // детектором: он находит сетку и на замазанном коде. Путь работает и без
+  // подсказок — тогда отбор гипотез идёт по структуре символа.
+  {
     const found = await recoverByOwnDetector([{ label: 'кадр', imageData }], hints);
     if (found.result) return { ...found, ms: Date.now() - started };
     if (found.problems.length && !problems.length) problems.push(...found.problems);
