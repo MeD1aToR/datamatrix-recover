@@ -26,6 +26,7 @@ import {
 import { contentProblems } from './dmContent';
 import { recoverByContext } from './dmContext';
 import { decodeHighLevel } from './dmDecode';
+import { normalizeGrid } from './dmLocal';
 import { base64Codewords, layoutVariants, paddingConsistent, paddingScore, tailWordCounts } from './dmLayout';
 import { scoreStructure, structureCells } from './dmScore';
 import { encodeHighLevel } from './dmEncode';
@@ -406,12 +407,17 @@ export function topPerSize(candidates: GridCandidate[], perSize = 2, limit = 12)
 
 /** Матрица 0/1 по яркостям ячеек. */
 export function matrixFromValues(values: Float64Array, size: number): number[][] {
+  // Локальные уровни бумаги и чернил: на снимке с перепадом освещения
+  // общий порог делит символ пополам, и код не читается вовсе.
+  const norm = normalizeGrid(values, size);
   const threshold = otsu(values);
   const matrix: number[][] = [];
   for (let row = 0; row < size; row += 1) {
     const line: number[] = [];
     for (let col = 0; col < size; col += 1) {
-      line.push(values[row * size + col] < threshold ? 1 : 0);
+      const p = norm[row * size + col];
+      // Ровно на середине решение неоднозначно — берём общий порог.
+      line.push(p > 0.5 ? 1 : p < 0.5 ? 0 : values[row * size + col] < threshold ? 1 : 0);
     }
     matrix.push(line);
   }

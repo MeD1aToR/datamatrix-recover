@@ -18,96 +18,48 @@
  */
 
 import { symbolWidth, wordModulesOf, type SymbolInfo } from './dm';
+import { localLevels, normalizeGrid } from './dmLocal';
 import { reedSolomonDecodeWithErasures } from './rs';
 
 /** Вероятность, что модуль тёмный: 1 — точно тёмный, 0 — точно светлый. */
 export type ModuleProbabilities = Float64Array;
 
 /**
- * Локальные уровни яркости вокруг модуля: среднее по тёмным и по светлым
- * соседям в окне 5×5.
- *
- * Локальные уровни вместо общих: на залитом снимке общий контраст мал,
- * а рядом с чистым участком он нормальный — и без локальности модуль
- * на границе заливки читался бы как уверенный.
- * Если в окне нет обоих классов (полностью тёмная или полностью светлая
- * область — как вокруг размытого модуля), берёмся общие уровни: иначе
- * размытый модуль «сравнялся» бы с соседями и выглядел уверенным.
- */
-function levelsAround(
-  values: Float64Array,
-  size: number,
-  row: number,
-  col: number,
-  threshold: number,
-  globalDark: number,
-  globalLight: number,
-): { dark: number; light: number } {
-  const darks: number[] = [];
-  const lights: number[] = [];
-  for (let dr = -2; dr <= 2; dr += 1) {
-    for (let dc = -2; dc <= 2; dc += 1) {
-      const rr = row + dr;
-      const cc = col + dc;
-      if (rr < 0 || cc < 0 || rr >= size || cc >= size) continue;
-      const value = values[rr * size + cc];
-      if (value < threshold) darks.push(value);
-      else lights.push(value);
-    }
-  }
-  if (darks.length < 2 || lights.length < 2) return { dark: globalDark, light: globalLight };
-  // Медиана, а не среднее: размытые соседи тянут среднее в середину,
-  // и модуль рядом с ними выглядел бы уверенным.
-  darks.sort((a, b) => a - b);
-  lights.sort((a, b) => a - b);
-  return {
-    dark: darks[Math.floor(darks.length / 2)],
-    light: lights[Math.floor(lights.length / 2)],
-  };
-}
-
-/**
  * Вероятности по модулям сетки.
  *
  * Модуль оценивается между уровнями чернила и бумаги: чем ближе яркость
- * к середине, тем меньше уверенности. Локальный контраст вокруг модуля
- * уточняет оценку: в размытом месте даже тёмный модуль нельзя считать
- * уверенным — там вероятность стягивается к 0.5.
+ * к середине, тем меньше уверенности. Уровни берутся локально — на снимке
+ * с перепадом освещения общий уровень делит символ пополам, и половина
+ * модулей читается «тёмной» независимо от настоящего цвета.
+ *
+ * Локальный контраст уточняет оценку: в размытом месте даже тёмный модуль
+ * нельзя считать уверенным — там вероятность стягивается к 0.5.
  */
 export function moduleProbabilities(
   values: Float64Array,
   size: number,
   threshold: number,
 ): ModuleProbabilities {
-  // Общие уровни чернила и бумаги — по всему символу.
-  let darkSum = 0;
-  let darkCount = 0;
-  let lightSum = 0;
-  let lightCount = 0;
-  for (const value of values) {
-    if (value < threshold) {
-      darkSum += value;
-      darkCount += 1;
-    } else {
-      lightSum += value;
-      lightCount += 1;
-    }
-  }
-  const globalDark = darkCount ? darkSum / darkCount : 0;
-  const globalLight = lightCount ? lightSum / lightCount : 255;
-  const span = Math.max(1, globalLight - globalDark);
+  void threshold;
+  const norm = normalizeGrid(values, size);
+  const { paper, ink } = localLevels(values, size);
+
+  // Общий размах уровней — насколько контрастен символ в принципе.
+  const all = Array.from(values).sort((a, b) => a - b);
+  const globalSpan = Math.max(
+    1,
+    all[Math.min(all.length - 1, Math.round((all.length - 1) * 0.75))] -
+      all[Math.round((all.length - 1) * 0.25)],
+  );
 
   const probs = new Float64Array(size * size);
   for (let row = 0; row < size; row += 1) {
     for (let col = 0; col < size; col += 1) {
-      const value = values[row * size + col];
-      // Насколько модуль тёмный по общим уровням.
-      const base = (globalLight - value) / span;
-      // Насколько вообще можно доверять картинке рядом: в смазанном
-      // месте локальный контраст мал, и уверенность падает до 0.5.
-      const local = levelsAround(values, size, row, col, threshold, globalDark, globalLight);
-      const contrast = Math.max(0, Math.min(1, (local.light - local.dark) / span));
-      probs[row * size + col] = Math.max(0, Math.min(1, 0.5 + (base - 0.5) * contrast));
+      const i = row * size + col;
+      // Насколько в этом месте вообще можно доверять картинке: в смазанном
+      // или выцветшем месте локальный контраст мал, и уверенность падает.
+      const contrast = Math.max(0, Math.min(1, (paper[i] - ink[i]) / globalSpan));
+      probs[i] = Math.max(0, Math.min(1, 0.5 + (norm[i] - 0.5) * contrast));
     }
   }
   return probs;

@@ -147,6 +147,8 @@ export function recoverPipeline(
     let tried = 0;
     let partial = false;
     const stageStart = Date.now();
+    /** Лучший найденный код: угадывающая сетка даёт больше ошибок, чем верная. */
+    let best: RecoveredCode | null = null;
     for (const candidate of list) {
       tried += 1;
       let du = candidate.du;
@@ -179,16 +181,23 @@ export function recoverPipeline(
           if (!partialFound) partialFound = result.code;
           continue;
         }
-        stages.push({
-          name: stage,
-          title: STAGE_TITLES[stage],
-          ms: Date.now() - stageStart,
-          tried,
-          outcome: 'code',
-        });
-        return result;
+        // Из нескольких прочитанных кодов берём тот, где ошибок меньше:
+        // сетка, смещённая на пол-модуля, тоже иногда «читается», но хуже.
+        if (!best || result.code.errors < best.errors) best = result.code;
+        if (best.errors === 0) break;
+        continue;
       }
       if (result.problems.length && !problems.length) problems.push(...result.problems);
+    }
+    if (best) {
+      stages.push({
+        name: stage,
+        title: STAGE_TITLES[stage],
+        ms: Date.now() - stageStart,
+        tried,
+        outcome: 'code',
+      });
+      return { code: best, problems: [] };
     }
     stages.push({
       name: stage,
