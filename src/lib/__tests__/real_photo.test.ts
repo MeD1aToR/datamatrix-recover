@@ -6,7 +6,8 @@ import { decodePng } from '../../../tools/png';
 import { detectCandidates, fitCorners } from '../dmDetect';
 import { buildSymbol, bySize } from '../dm';
 import { encodeAscii, GS } from '../gs1';
-import { diagnoseGrid, readMatrix, recoverFromDetector, recoverSymbolReport } from '../dmRecover';
+import { diagnoseGrid, readMatrix } from '../dmRecover';
+import { recoverFromDetector, recoverSymbolReport } from '../dmPipeline';
 import { type Frame } from '../pixels';
 
 /**

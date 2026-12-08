@@ -10,7 +10,7 @@ import {
   type ReaderOptions,
 } from 'zxing-wasm/reader';
 
-import { recoverFromDetector, recoverSymbolReport, type RecoveryHints } from './dmRecover';
+import { recoverFromDetector, recoverSymbolReport, type RecoveryHints } from './dmPipeline';
 import type { SymbolCorners } from './dmRecover';
 
 let prepared = false;
@@ -121,8 +121,8 @@ export interface ScanAttempt {
 export interface RecoveredResult {
   text: string;
   gs1: boolean;
-  /** Чем получено: обычное чтение, по стёртым словам или по подсказкам. */
-  mode: 'decoded' | 'erasures' | 'hints' | 'structure';
+  /** Чем получено: обычное чтение, по стёртым словам, по подсказкам или мягкое чтение. */
+  mode: 'decoded' | 'erasures' | 'hints' | 'structure' | 'soft';
   /** Сколько кодовых слов исправлено. */
   errors: number;
   /** Размер символа в модулях. */
@@ -141,6 +141,8 @@ export interface RecoveryOutcome {
   result: RecoveredResult | null;
   /** Почему не удалось (пусто — удалось). */
   problems: string[];
+  /** Сколько миллисекунд заняло восстановление. */
+  ms?: number;
 }
 
 /**
@@ -242,6 +244,7 @@ export async function recoverDataMatrix(
   hints?: RecoveryHints,
 ): Promise<RecoveryOutcome> {
   prepareScanner();
+  const started = Date.now();
   const binarizers: BinarizerName[] = ['LocalAverage', 'GlobalHistogram', 'FixedThreshold'];
   const problems: string[] = [];
   const positions: { position: SymbolCorners; imageData: ImageData }[] = [];
@@ -256,7 +259,7 @@ export async function recoverDataMatrix(
 
   if (positions.length) {
     const byPositions = await recoverFromPositions(positions, hints);
-    if (byPositions.result) return byPositions;
+    if (byPositions.result) return { ...byPositions, ms: Date.now() - started };
     if (byPositions.problems.length && !problems.length) problems.push(...byPositions.problems);
   }
 
@@ -264,7 +267,7 @@ export async function recoverDataMatrix(
   // детектором: он находит сетку и на замазанном коде.
   if (hints?.gtin) {
     const found = await recoverByOwnDetector([{ label: 'кадр', imageData }], hints);
-    if (found.result) return found;
+    if (found.result) return { ...found, ms: Date.now() - started };
     if (found.problems.length && !problems.length) problems.push(...found.problems);
   }
 
@@ -273,6 +276,7 @@ export async function recoverDataMatrix(
     problems: problems.length
       ? problems
       : ['Восстановить не удалось: повреждений слишком много или код на кадре не найден.'],
+    ms: Date.now() - started,
   };
 }
 

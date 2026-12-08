@@ -464,6 +464,28 @@ export function symbolPosition(si: SymbolInfo, y: number, x: number): [number, n
   return [y + 1 + Math.floor(y / si.blockH) * 2, x + 1 + Math.floor(x / si.blockW) * 2];
 }
 
+/** Кэш: модули каждого кодового слова в полном символе. */
+const wordModulesCache = new Map<number, [number, number][][]>();
+
+/**
+ * Модули каждого кодового слова символа (по размещению ISO 16022).
+ *
+ * Порядок совпадает с потоком кодовых слов: сначала данные, потом ECC.
+ * Нужен мягкому чтению: по этим координатам у каждого модуля известна
+ * вероятность, а значит и уверенность в каждом кодовом слове.
+ */
+export function wordModulesOf(si: SymbolInfo): [number, number][][] {
+  const key = symbolWidth(si);
+  let value = wordModulesCache.get(key);
+  if (!value) {
+    value = visitMatrix(dataHeight(si), dataWidth(si)).map((group) =>
+      group.map(([r, c]) => symbolPosition(si, r, c)),
+    );
+    wordModulesCache.set(key, value);
+  }
+  return value;
+}
+
 /** Кодовое слово заполнения (PAD) ISO 16022. */
 export const PAD = 129;
 

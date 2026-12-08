@@ -12,7 +12,8 @@ import {
   visitMatrix,
   type SymbolInfo,
 } from '../dm';
-import { recoverSymbol, type Frame, type SymbolCorners } from '../dmRecover';
+import { recoverSymbol } from '../dmPipeline';
+import type { Frame, SymbolCorners } from '../dmRecover';
 
 const GS = String.fromCharCode(0x1d);
 const EXPECTED = `010466015365847121000006JLIGQDQ${GS}91EE11${GS}92DlquiZFgBK2KzY6h27x9DEcd3lWoPra4bvovNY/tfbk=`;

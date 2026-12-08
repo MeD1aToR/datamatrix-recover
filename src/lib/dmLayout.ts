@@ -11,7 +11,7 @@
  * не тратят ресурс коррекции Reed-Solomon.
  */
 
-import { padCodewords } from './dm';
+import { PAD, padCodewords } from './dm';
 import { encodeAscii } from './gs1';
 
 /** AI, под которым лежит криптографическая подпись. */
@@ -134,6 +134,30 @@ export function paddingScore(codewords: number[], capacity: number, start: numbe
     if (codewords[start + i] === expected[i]) matches += 1;
   }
   return matches;
+}
+
+/**
+ * Сходится ли заполнение символа: PAD в начале заполнения и дальше
+ * псевдослучайная последовательность 253.
+ *
+ * Заполнение детерминировано, поэтому у верного решения оно совпадает
+ * слово в слово. Это независимая от содержимого проверка: мусорное
+ * решение, похожее на правдоподобный код, её не проходит.
+ */
+export function paddingConsistent(codewords: number[], capacity: number): boolean {
+  const expected = padCodewords([], capacity);
+  for (let start = capacity - 1; start >= 0; start -= 1) {
+    if (codewords[start] !== PAD) continue;
+    let ok = true;
+    for (let i = start + 1; i < capacity; i += 1) {
+      if (codewords[i] !== expected[i]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
 }
 
 /**

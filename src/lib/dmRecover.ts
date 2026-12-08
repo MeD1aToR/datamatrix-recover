@@ -20,19 +20,21 @@ import {
   symbolHeight,
   symbolWidth,
   visitMatrix,
+  wordModulesOf,
   type SymbolInfo,
 } from './dm';
 import { decodeHighLevel } from './dmDecode';
-import { detectCandidatesBySize, fitCorners, SIZE_PRIORITY } from './dmDetect';
-import { base64Codewords, layoutVariants, paddingScore, tailWordCounts } from './dmLayout';
+import { base64Codewords, layoutVariants, paddingConsistent, paddingScore, tailWordCounts } from './dmLayout';
 import { scoreStructure, structureCells } from './dmScore';
 import { encodeHighLevel } from './dmEncode';
 import { checkContent } from './gs1Check';
 import { encodeAscii } from './gs1';
 import { luma, otsu, pointAt, project, sampleAt, type Frame, type Point, type SymbolCorners } from './pixels';
 import { reedSolomonDecode, reedSolomonDecodeWithErasures } from './rs';
+import { moduleProbabilities, softDecode } from './dmSoft';
 
 export type { Frame, Point, SymbolCorners };
+export { wordModulesOf };
 
 /** Что пользователь ввёл вручную, чтобы помочь исправлению ошибок. */
 export interface RecoveryHints {
@@ -57,8 +59,8 @@ export interface RecoveredCode {
   errors: number;
   /** Размер символа в модулях. */
   size: number;
-  /** Чем получено: обычное чтение, по стёртым словам или по подсказкам. */
-  mode: 'decoded' | 'erasures' | 'hints' | 'structure';
+  /** Чем получено: обычное чтение, по стёртым словам, по подсказкам или мягкое чтение. */
+  mode: 'decoded' | 'erasures' | 'hints' | 'structure' | 'soft';
   /** Найдены ли в тексте введённые значения (GTIN и SN). */
   confirmed: { gtin: boolean; sn: boolean };
   /**
@@ -80,10 +82,10 @@ const SHIFTS = [-0.5, -0.25, 0, 0.25, 0.5];
 const SHIFTS_PER_SIZE = 3;
 
 /** Сколько кандидатов пробуем на декодирование. */
-const MAX_CANDIDATES = 24;
+export const MAX_CANDIDATES = 24;
 
 /** Радиус окна усреднения для сетки n x n. */
-function windowRadius(corners: SymbolCorners, n: number): number {
+export function windowRadius(corners: SymbolCorners, n: number): number {
   const side = Math.hypot(
     corners.topRight.x - corners.topLeft.x,
     corners.topRight.y - corners.topLeft.y,
@@ -144,7 +146,7 @@ function structureScore(
 }
 
 /** Слова ASCII-режима для цифр: пары 130+nn, непарный хвост — одиночный символ. */
-function digitWords(digits: string): number[] {
+export function digitWords(digits: string): number[] {
   const out: number[] = [];
   let i = 0;
   while (i + 1 < digits.length) {
@@ -374,7 +376,7 @@ function partialCode(
   };
 }
 /** Вариант сетки: размер, сдвиг и качество совпадения со структурой. */
-interface GridCandidate {
+export interface GridCandidate {
   size: number;
   du: number;
   dv: number;
@@ -382,7 +384,7 @@ interface GridCandidate {
 }
 
 /** Собирает варианты сетки: по каждому размеру лучшие сдвиги. */
-function collectCandidates(frame: Frame, corners: SymbolCorners): GridCandidate[] {
+export function collectCandidates(frame: Frame, corners: SymbolCorners): GridCandidate[] {
   const candidates: GridCandidate[] = [];
   for (const size of SIZES) {
     const si = bySize(size);
@@ -412,7 +414,7 @@ function collectCandidates(frame: Frame, corners: SymbolCorners): GridCandidate[
  * а настоящий размер уходит в хвост списка. Поэтому для дорогих стадий
  * восстановления берём лучшие сетки каждого размера, а не общий топ.
  */
-function topPerSize(candidates: GridCandidate[], perSize = 2, limit = 12): GridCandidate[] {
+export function topPerSize(candidates: GridCandidate[], perSize = 2, limit = 12): GridCandidate[] {
   const groups = new Map<number, GridCandidate[]>();
   for (const candidate of candidates) {
     const list = groups.get(candidate.size) ?? [];
@@ -429,7 +431,7 @@ function topPerSize(candidates: GridCandidate[], perSize = 2, limit = 12): GridC
 }
 
 /** Матрица 0/1 по яркостям ячеек. */
-function matrixFromValues(values: Float64Array, size: number): number[][] {
+export function matrixFromValues(values: Float64Array, size: number): number[][] {
   const threshold = otsu(values);
   const matrix: number[][] = [];
   for (let row = 0; row < size; row += 1) {
@@ -467,22 +469,6 @@ function decodeMatrix(
   const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
   if (!decoded) return null;
   return { text: decoded.text, gs1: decoded.gs1, errors: fixed.errors };
-}
-
-/** Кэш: модули каждого кодового слова в полном символе. */
-const wordModulesCache = new Map<number, [number, number][][]>();
-
-/** Модули каждого кодового слова символа (по размещению ISO 16022). */
-export function wordModulesOf(si: SymbolInfo): [number, number][][] {
-  const key = symbolWidth(si);
-  let value = wordModulesCache.get(key);
-  if (!value) {
-    value = visitMatrix(dataHeight(si), dataWidth(si)).map((group) =>
-      group.map(([r, c]) => symbolPosition(si, r, c)),
-    );
-    wordModulesCache.set(key, value);
-  }
-  return value;
 }
 
 /**
@@ -959,15 +945,87 @@ function recoverByLayout(
 }
 
 /**
+ * Мягкое восстановление: у каждого модуля есть вероятность, а не только
+ * «тёмный/светлый».
+ *
+ * Стираются наименее уверенные слова, Reed-Solomon исправляет остальное,
+ * а решение проверяется дважды: по снимку (мягкая правдоподобность) и по
+ * заполнению символа (оно детерминировано и мусорному решению не поддаётся).
+ *
+ * Вариант с подставленной известной частью (GTIN и серийный номер) самый
+ * сильный: известная часть защищается от правок, и всё оставшееся усилие
+ * Reed-Solomon тратится на крипто-хвост — именно его и не хватает при
+ * залитом снимке.
+ */
+function recoverBySoft(
+  codewords: number[],
+  si: SymbolInfo,
+  size: number,
+  hints: RecoveryHints | undefined,
+  values: Float64Array,
+): { code: RecoveredCode | null; problems: string[] } {
+  const problems: string[] = [];
+  const probs = moduleProbabilities(values, size, otsu(values));
+
+  /** Варианты: сначала с подставленной известной частью, потом без неё. */
+  const setups: { received: number[]; protected: number[] }[] = [];
+  if (hints?.gtin) {
+    for (const variant of prefixVariants(hints)) {
+      const match = matchPrefix(codewords, variant.codewords);
+      if (match.ratio < 0.5) continue;
+      const patched = [...codewords];
+      for (let i = 0; i < variant.codewords.length; i += 1) {
+        patched[match.position + i] = variant.codewords[i];
+      }
+      setups.push({
+        received: patched,
+        protected: variant.codewords.map((_, i) => match.position + i),
+      });
+    }
+  }
+  setups.push({ received: [...codewords], protected: [] });
+
+  for (const setup of setups) {
+    const candidates = softDecode(si, setup.received, probs, size, {
+      protectedWords: setup.protected,
+    });
+    for (const candidate of candidates) {
+      const decoded = decodeHighLevel(candidate.data);
+      if (!decoded) continue;
+      const found = contentProblems(decoded.text, hints);
+      if (found.length) {
+        if (!problems.length) problems.push(...found);
+        continue;
+      }
+      // Заполнение символа детерминировано: если оно не сходится, решение
+      // неверное, даже когда содержимое выглядит правдоподобно.
+      if (!paddingConsistent(candidate.data, si.dataCapacity)) continue;
+      return {
+        code: {
+          text: decoded.text,
+          gs1: decoded.gs1,
+          errors: candidate.errors,
+          size,
+          mode: 'soft',
+          confirmed: checkHints(decoded.text, hints),
+        },
+        problems: [],
+      };
+    }
+  }
+  return { code: null, problems };
+}
+
+/**
  * Пытается прочитать матрицу: сначала обычным декодированием, затем по
  * стёртым словам, затем с подсказками пользователя (GTIN/SN).
  */
-function readMatrixWithHints(
+export function readMatrixWithHints(
   matrix: number[][],
   size: number,
   values: Float64Array,
   hints?: RecoveryHints,
-  stage: 'plain' | 'structure' | 'hints' | 'erasures' = 'plain',
+  stage: 'plain' | 'structure' | 'hints' | 'erasures' | 'soft' = 'plain',
 ): { code: RecoveredCode | null; problems: string[] } {
   const si = bySize(size);
   const codewords = codewordsFromBitMatrix(matrix, si);
@@ -998,6 +1056,10 @@ function readMatrixWithHints(
       code: null,
       problems: byLayout.problems.length ? byLayout.problems : byStructure.problems,
     };
+  }
+
+  if (stage === 'soft') {
+    return recoverBySoft(codewords, si, size, hints, values);
   }
 
   const suspects = suspectWords(codewords, si, values, size);
@@ -1068,145 +1130,6 @@ function readMatrixWithHints(
   return { code: null, problems };
 }
 
-/** Итог восстановления: код (если восстановился) и причины неудачи. */
-export interface RecoveryReport {
-  /** Восстановленный код; null — восстановить не удалось. */
-  code: RecoveredCode | null;
-  /** Почему не удалось (пусто — удалось). */
-  problems: string[];
-}
-
-/**
- * Пытается прочитать символ по его углам: перебирает размер сетки и сдвиг,
- * снимает матрицу, исправляет ошибки Reed-Solomon и разбирает данные.
- * null — восстановить не удалось.
- */
-export function recoverSymbol(
-  frame: Frame,
-  corners: SymbolCorners,
-  hints?: RecoveryHints,
-): RecoveredCode | null {
-  return recoverSymbolReport(frame, corners, hints).code;
-}
-
-/**
- * То же, но с объяснением: если код не принят, возвращается, что с ним
- * не так (пустой крипто-хвост, неверная контрольная цифра и тому подобное).
- */
-export function recoverSymbolReport(
-  frame: Frame,
-  corners: SymbolCorners,
-  hints?: RecoveryHints,
-): RecoveryReport {
-  const candidates = collectCandidates(frame, corners);
-  if (!candidates.length) {
-    return { code: null, problems: ['Символ на кадре не найден.'] };
-  }
-
-  /** Калибровка сдвига по известным полям — один раз на размер символа. */
-  const calibration = new Map<number, { du: number; dv: number } | null>();
-  const problems: string[] = [];
-  /** Частичное восстановление: известная часть подтверждена, подпись — нет. */
-  let partialFound: RecoveredCode | null = null;
-
-  /** Пробует один способ восстановления по списку сеток. */
-  const tryStage = (
-    stage: 'plain' | 'structure' | 'hints' | 'erasures',
-    list: GridCandidate[],
-  ): { code: RecoveredCode | null; problems: string[] } => {
-    for (const candidate of list) {
-      let du = candidate.du;
-      let dv = candidate.dv;
-      if ((stage === 'structure' || stage === 'hints') && hints?.gtin) {
-        if (!calibration.has(candidate.size)) {
-          calibration.set(candidate.size, calibrateByKnown(frame, corners, candidate.size, hints));
-        }
-        const shifted = calibration.get(candidate.size);
-        if (shifted) {
-          du = shifted.du;
-          dv = shifted.dv;
-        }
-      }
-      const values = sampleGrid(
-        frame,
-        corners,
-        candidate.size,
-        du,
-        dv,
-        windowRadius(corners, candidate.size),
-      );
-      const matrix = matrixFromValues(values, candidate.size);
-      const result = readMatrixWithHints(matrix, candidate.size, values, hints, stage);
-      if (result.code) {
-        // Частичный результат — известная часть подтверждена, подпись нет.
-        // Полное восстановление важнее: запоминаем и продолжаем перебор.
-        if (result.code.partial) {
-          if (!partialFound) partialFound = result.code;
-          continue;
-        }
-        return result;
-      }
-      if (result.problems.length && !problems.length) problems.push(...result.problems);
-    }
-    return { code: null, problems };
-  };
-
-  // 1. Обычное чтение — по всем найденным сеткам.
-  const plain = tryStage('plain', candidates.slice(0, MAX_CANDIDATES));
-  if (plain.code) return plain;
-
-  // 2. Структурное восстановление — по лучшим сеткам каждого размера:
-  //    перебор длин дорогой, но настоящий размер символа не обязан быть
-  //    первым по оценке структуры.
-  if (hints?.gtin) {
-    const structure = tryStage('structure', topPerSize(candidates));
-    if (structure.code) return structure;
-  }
-
-  // 3. Подстановка введённого GTIN.
-  if (hints?.gtin) {
-    const byHints = tryStage('hints', topPerSize(candidates));
-    if (byHints.code) return byHints;
-  }
-
-  // 4. Стирания подозрительных слов.
-  const byErasures = tryStage('erasures', candidates.slice(0, MAX_CANDIDATES));
-  if (byErasures.code) return byErasures;
-
-  // Частичное восстановление — известная часть кода подтверждена.
-  if (partialFound) return { code: partialFound, problems: [] };
-
-  return {
-    code: null,
-    problems: problems.length
-      ? problems
-      : ['Восстановить не удалось: повреждений слишком много или код на кадре не найден.'],
-  };
-}
-
-/** Настройки поиска символа собственным детектором. */
-export interface DetectorRecoveryOptions {
-  /** Сколько гипотез проверяем восстановлением. */
-  attempts?: number;
-  /** Приоритет размеров символа (36x36 — основной для МДЛП). */
-  sizes?: number[];
-  /** Бюджет времени на подгонку углов, мс. */
-  budgetMs?: number;
-  /** Общий бюджет времени на весь поиск, мс. */
-  totalMs?: number;
-}
-
-/** Ожидаемое начало кода по введённому GTIN: FNC1 + AI(01) + пары цифр. */
-function gtinPrefixCandidates(gtin: string): number[][] {
-  const digits = gtin.replace(/\D/g, '');
-  if (digits.length < 8) return [];
-  const body = digitWords(digits);
-  return [
-    [232, 131, ...body],
-    [232, ...body],
-  ];
-}
-
 /** Позиции модулей первых слов кода в области данных. */
 export function prefixProbes(si: SymbolInfo, count: number): [number, number][][] {
   const groups = visitMatrix(dataHeight(si), dataWidth(si));
@@ -1262,76 +1185,6 @@ export function prefixMismatch(
     }
   }
   return best;
-}
-
-/**
- * Восстановление по геометрии собственного детектора.
- *
- * Нужно там, где zxing символ не нашёл вовсе: он не нашёл — значит и положения
- * не отдал, а восстановление без углов невозможно. Свой детектор находит
- * гипотезы сетки даже на замазанном коде.
- *
- * Порядок работы:
- * 1. детектор даёт гипотезы, дешёвые фильтры отсекают случайные сетки;
- * 2. быстрая подгонка углов (структура символа);
- * 3. отбор по содержимому: начало кода должно совпасть с введённым GTIN;
- * 4. точная подгонка углов и восстановление для отобранных гипотез.
- */
-export function recoverFromDetector(
-  frame: Frame,
-  hints?: RecoveryHints,
-  options: DetectorRecoveryOptions = {},
-): { code: RecoveredCode | null; problems: string[]; tried: number } {
-  const { attempts = 6, sizes = SIZE_PRIORITY, budgetMs = 1200, totalMs = 9000 } = options;
-  const problems: string[] = [];
-  let tried = 0;
-  const startedAt = Date.now();
-
-  const groups = detectCandidatesBySize(frame, sizes, { budgetMs });
-  const expected = hints?.gtin ? gtinPrefixCandidates(hints.gtin) : [];
-
-  for (const [size, candidates] of groups) {
-    if (Date.now() - startedAt > totalMs) break;
-    const si = bySize(size);
-    // Отбор по содержимому: гипотеза, где читается известный GTIN, — настоящая.
-    const shortlist: { candidate: (typeof candidates)[number]; mismatch: number }[] = [];
-    if (expected.length) {
-      const probes = prefixProbes(si, expected[0].length);
-      for (const candidate of candidates) {
-        let mismatch = expected[0].length;
-        for (const words of expected) {
-          mismatch = Math.min(mismatch, prefixMismatch(frame, candidate.corners, si, probes, words));
-        }
-        if (mismatch <= 3) shortlist.push({ candidate, mismatch });
-      }
-      shortlist.sort((a, b) => a.mismatch - b.mismatch);
-    }
-    const list = shortlist.length
-      ? [
-          ...shortlist.map((item) => item.candidate),
-          // Отбор по содержимому — приоритет, но не единственный: если гипотеза
-          // читает GTIN плохо (фото сильно повреждено), верная сетка может
-          // остаться вне шортлиста — добавляем лучшие по оценке структуры.
-          ...candidates
-            .slice(0, attempts)
-            .filter((c) => !shortlist.some((item) => item.candidate === c)),
-        ]
-      : candidates.slice(0, attempts);
-
-    for (const candidate of list.slice(0, attempts * 2)) {
-      if (Date.now() - startedAt > totalMs) break;
-      tried += 1;
-      const precise = fitCorners(frame, {
-        corners: candidate.corners,
-        size: candidate.size,
-        score: candidate.score,
-      });
-      const report = recoverSymbolReport(frame, precise.corners, hints);
-      if (report.code) return { code: report.code, problems: [], tried };
-      if (report.problems.length && !problems.length) problems.push(...report.problems);
-    }
-  }
-  return { code: null, problems, tried };
 }
 
 /** Диагностика одной сетки: сколько слов нужно стереть, чтобы прошёл RS. */

@@ -21,8 +21,8 @@ export interface ScannedCode {
   source: 'camera' | 'file' | 'manual';
   /** Код восстановлен исправлением ошибок, а не прочитан как есть. */
   recovered?: boolean;
-  /** Как восстановлено: по стёртым словам или по подсказкам. */
-  recovery?: 'erasures' | 'hints' | 'structure';
+  /** Как восстановлено: по стёртым словам, по подсказкам или мягким чтением. */
+  recovery?: 'erasures' | 'hints' | 'structure' | 'soft';
   /** Подтверждено ли введённым GTIN. */
   gtinConfirmed?: boolean;
   /** Восстановлена только известная часть кода: подпись не восстановлена. */
@@ -236,12 +236,15 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       const how =
         recovered.mode === 'structure'
           ? 'по структуре кода: известная часть подставлена, крипто-хвост посчитан по ECC'
-          : recovered.mode === 'hints'
-            ? 'по подсказкам'
-            : 'по стёртым словам';
+          : recovered.mode === 'soft'
+            ? 'мягким чтением: подозрительные слова стёрты по вероятности, остальное исправлено по ECC'
+            : recovered.mode === 'hints'
+              ? 'по подсказкам'
+              : 'по стёртым словам';
       setRecoveryNote(
         `Код восстановлен ${how}: исправлено ${recovered.errors} слов` +
-          (recovered.confirmed.gtin ? ', GTIN подтверждён.' : '.'),
+          (recovered.confirmed.gtin ? ', GTIN подтверждён.' : '.') +
+          (outcome.ms ? ` Заняло ${(outcome.ms / 1000).toFixed(1)} с.` : ''),
       );
     } catch (e) {
       setRecoveryNote(`Не удалось восстановить код: ${(e as Error).message}`);
