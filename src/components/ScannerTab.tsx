@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
+import type { RecoveryHints } from '../lib/dmRecover';
 import { enhanceVariants, estimateSharpness } from '../lib/preprocess';
 import {
   decodeErrorHint,
   isDecoded,
   readDataMatrix,
-  recoverByOwnDetector,
   recoverDataMatrix,
-  recoverFromPositions,
   type RecoveredResult,
 } from '../lib/scan';
 import { useCameraScanner } from '../hooks/useCameraScanner';
@@ -31,6 +29,26 @@ export interface ScannedCode {
 interface ScannerTabProps {
   onCode: (code: ScannedCode) => void;
 }
+
+/**
+ * Шаги сканирования.
+ *
+ * 1. кадр — камера или файл;
+ * 2. чтение в лоб — код читается как есть, без перебора;
+ * 3. восстановление по GTIN и SN с этикетки — известная часть подставляется
+ *    как достоверная, остальное считается по контрольным словам;
+ * 4. глубокий поиск — перебор вариантов сетки, если и это не вышло.
+ */
+type Step = 'frame' | 'read' | 'hints' | 'deep';
+
+const STEP_NUMBER: Record<Step, number> = { frame: 1, read: 2, hints: 3, deep: 4 };
+
+const STEP_TITLE: Record<Step, string> = {
+  frame: 'Шаг 1 — возьмите кадр: камера или фото кода.',
+  read: 'Шаг 2 — читаем код как есть, без перебора.',
+  hints: 'Шаг 3 — код не прочитан. Введите GTIN и серийный номер с этикетки.',
+  deep: 'Шаг 4 — глубокий поиск: перебор вариантов сетки, это долго.',
+};
 
 function toCode(result: ReadResult, source: ScannedCode['source']): ScannedCode {
   return {
@@ -57,9 +75,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   const [manual, setManual] = useState('');
   const [gtin, setGtin] = useState('');
   const [sn, setSn] = useState('');
-  const [series, setSeries] = useState('');
-  const [dateMade, setDateMade] = useState('');
-  const [dateExp, setDateExp] = useState('');
+  const [step, setStep] = useState<Step>('frame');
   const [busy, setBusy] = useState(false);
   const [photoError, setPhotoError] = useState<string | null>(null);
   const [sharpness, setSharpness] = useState<number | null>(null);
@@ -74,24 +90,14 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     const cleanGtin = gtin.replace(/\D/g, '');
     if (cleanGtin.length >= 8) out.gtin = cleanGtin;
     if (sn.trim().length >= 2) out.sn = sn.trim();
-    if (series.trim()) out.series = series.trim();
-    if (dateMade.trim()) out.dateMade = dateMade.trim();
-    if (dateExp.trim()) out.dateExp = dateExp.trim();
     return out;
-  }, [gtin, sn, series, dateMade, dateExp]);
+  }, [gtin, sn]);
 
   const handleDetected = (result: ReadResult) => {
     onCode(toCode(result, 'camera'));
   };
 
-  const handleRecovered = (result: RecoveredResult) => {
-    onCode(toRecoveredCode(result, 'camera'));
-  };
-
-  const scanner = useCameraScanner(handleDetected, setHint, {
-    getHints: hints,
-    onRecovered: handleRecovered,
-  });
+  const scanner = useCameraScanner(handleDetected, setHint);
 
   /** Глубокий поиск: перебор сеток в отдельном потоке, с прогрессом. */
   const deep = useDeepSearch();
@@ -129,9 +135,12 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     void scanner.start();
   };
 
+  /** Шаг 2: чтение кадра как есть. Не прочиталось — идём к вводу GTIN и SN. */
   const handleFile = async (file: File) => {
     setBusy(true);
     setPhotoError(null);
+    setRecoveryNote(null);
+    setStep('read');
     try {
       const bitmap = await createImageBitmap(file);
       const scale = Math.min(1, 1400 / Math.max(bitmap.width, bitmap.height));
@@ -156,8 +165,6 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       ];
       const binarizers = ['LocalAverage', 'GlobalHistogram', 'FixedThreshold'] as const;
       let failure = null;
-      /** Положения символа, найденные zxing, — по ним будем восстанавливать. */
-      const positions: { position: SymbolCorners; imageData: ImageData }[] = [];
 
       for (const variant of variants) {
         for (const binarizer of binarizers) {
@@ -171,46 +178,19 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
             return;
           }
           failure = results.find((r) => r.error) ?? failure;
-          for (const result of results) {
-            if (result.position) positions.push({ position: result.position, imageData: variant.imageData });
-          }
         }
       }
 
-      // Обычное чтение не вышло — пробуем исправить ошибки по введённым значениям.
-      const hintValues = hints();
-      if (hintValues.gtin && positions.length) {
-        const byPositions = await recoverFromPositions(positions, hintValues);
-        if (byPositions.result) {
-          onCode(toRecoveredCode(byPositions.result, 'file'));
-          return;
-        }
-      }
-      // zxing символ не нашёл — ищем своим детектором. На бинарном кадре
-      // (адаптивный порог) он видит символ заметно лучше, чем на оригинале.
-      // Путь работает и без подсказок: отбор гипотез идёт по структуре.
-      {
-        const forDetector = [
-          ...variants.filter((v) => v.label.startsWith('адаптивный порог')),
-          ...variants.filter((v) => !v.label.startsWith('адаптивный порог')),
-        ];
-        const byDetector = await recoverByOwnDetector(forDetector, hintValues);
-        if (byDetector.result) {
-          onCode(toRecoveredCode(byDetector.result, 'file'));
-          return;
-        }
-        setRecoveryNote(
-          `Восстановить не удалось: ${byDetector.problems[0] ?? 'повреждений слишком много'}`,
-        );
-      }
-
+      // Не прочиталось: показываем, что делать дальше.
       setPhotoError(
         failure
           ? decodeErrorHint(failure) ?? 'Код на фото не распознан.'
-          : 'Код на фото не распознан. Попробуйте снимок ближе, ровнее, без бликов — или введите содержимое вручную.',
+          : 'Код на фото не распознан. Введите GTIN и серийный номер с этикетки — по ним код восстанавливается точно.',
       );
+      setStep('hints');
     } catch (e) {
       setPhotoError(`Не удалось обработать фото: ${(e as Error).message}`);
+      setStep('hints');
     } finally {
       setBusy(false);
     }
@@ -227,7 +207,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     });
   };
 
-  /** Восстановление кода по введённым значениям. */
+  /** Шаг 3: восстановление по введённым GTIN и SN. */
   const runRecovery = async () => {
     setBusy(true);
     setRecoveryNote(null);
@@ -241,6 +221,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       const outcome = await recoverDataMatrix(frame, hints());
       if (!outcome.result) {
         setRecoveryNote(`Восстановить не удалось: ${outcome.problems[0]}`);
+        setStep('deep');
         return;
       }
       const recovered = outcome.result;
@@ -260,12 +241,13 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       );
     } catch (e) {
       setRecoveryNote(`Не удалось восстановить код: ${(e as Error).message}`);
+      setStep('deep');
     } finally {
       setBusy(false);
     }
   };
 
-  /** Глубокий поиск: перебор всех вариантов сетки, если обычное восстановление не справилось. */
+  /** Шаг 4: глубокий поиск — перебор всех вариантов сетки. */
   const runDeepSearch = () => {
     const frame = lastPhotoRef.current ?? scanner.capture();
     if (!frame) {
@@ -276,194 +258,170 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     deep.start(frame, hints());
   };
 
+  /** Начать заново: другой кадр, другой код. */
+  const restart = () => {
+    setStep('frame');
+    setPhotoError(null);
+    setRecoveryNote(null);
+  };
+
   return (
     <>
       <div className="card">
-        <h2>Сканирование камерой</h2>
-        <div className="scan-viewport">
-          <video ref={scanner.videoRef} playsInline muted />
-          {scanner.state !== 'running' && (
-            <div className="scan-placeholder">
-              {scanner.state === 'starting'
-                ? 'Включаем камеру…'
-                : 'Наведите камеру на код Data Matrix'}
+        <div className="spread">
+          <h2 style={{ margin: 0 }}>Скан</h2>
+          <span className="badge info">
+            Шаг {STEP_NUMBER[step]} из 4
+          </span>
+        </div>
+        <p className="hint" style={{ marginTop: 8 }}>
+          {STEP_TITLE[step]}
+        </p>
+
+        {step === 'frame' && (
+          <>
+            <div className="scan-viewport">
+              <video ref={scanner.videoRef} playsInline muted />
+              {scanner.state !== 'running' && (
+                <div className="scan-placeholder">
+                  {scanner.state === 'starting'
+                    ? 'Включаем камеру…'
+                    : 'Наведите камеру на код Data Matrix'}
+                </div>
+              )}
+              {scanner.state === 'running' && <div className="scan-frame" />}
             </div>
-          )}
-          {scanner.state === 'running' && <div className="scan-frame" />}
-        </div>
 
-        <div className="button-row" style={{ marginTop: 12 }}>
-          {scanner.state === 'running' ? (
-            <button className="btn" onClick={scanner.stop}>
-              Остановить
-            </button>
-          ) : (
-            <button className="btn primary" onClick={startCamera}>
-              Открыть камеру
-            </button>
-          )}
-          {scanner.torchAvailable && scanner.state === 'running' && (
-            <button className="btn" onClick={scanner.toggleTorch}>
-              {scanner.torchOn ? 'Выключить свет' : 'Включить свет'}
-            </button>
-          )}
-          {scanner.zoomAvailable && scanner.state === 'running' && (
-            <>
-              <button
-                className="btn"
-                aria-pressed={scanner.zoom === 1}
-                onClick={() => scanner.setZoom(1)}
-              >
-                1×
+            <div className="button-row" style={{ marginTop: 12 }}>
+              {scanner.state === 'running' ? (
+                <button className="btn" onClick={scanner.stop}>
+                  Остановить
+                </button>
+              ) : (
+                <button className="btn primary" onClick={startCamera}>
+                  Открыть камеру
+                </button>
+              )}
+              {scanner.torchAvailable && scanner.state === 'running' && (
+                <button className="btn" onClick={scanner.toggleTorch}>
+                  {scanner.torchOn ? 'Выключить свет' : 'Включить свет'}
+                </button>
+              )}
+              {scanner.zoomAvailable && scanner.state === 'running' && (
+                <>
+                  <button
+                    className="btn"
+                    aria-pressed={scanner.zoom === 1}
+                    onClick={() => scanner.setZoom(1)}
+                  >
+                    1×
+                  </button>
+                  <button
+                    className="btn"
+                    aria-pressed={scanner.zoom === 2}
+                    onClick={() => scanner.setZoom(2)}
+                  >
+                    2×
+                  </button>
+                  <button
+                    className="btn"
+                    aria-pressed={scanner.zoom === 4}
+                    onClick={() => scanner.setZoom(4)}
+                  >
+                    4×
+                  </button>
+                </>
+              )}
+              <button className="btn" onClick={() => fileRef.current?.click()} disabled={busy}>
+                {busy ? 'Обработка…' : 'Выбрать фото'}
               </button>
-              <button
-                className="btn"
-                aria-pressed={scanner.zoom === 2}
-                onClick={() => scanner.setZoom(2)}
-              >
-                2×
-              </button>
-              <button
-                className="btn"
-                aria-pressed={scanner.zoom === 4}
-                onClick={() => scanner.setZoom(4)}
-              >
-                4×
-              </button>
-            </>
-          )}
-          <button className="btn" onClick={() => fileRef.current?.click()} disabled={busy}>
-            {busy ? 'Обработка…' : 'Выбрать фото'}
-          </button>
-        </div>
-        <input
-          ref={fileRef}
-          className="file-input"
-          type="file"
-          accept="image/*"
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (file) void handleFile(file);
-            e.target.value = '';
-          }}
-        />
-
-        {scanner.error && (
-          <div className="notice warn" style={{ marginTop: 12 }}>
-            {scanner.error}
-          </div>
+            </div>
+            <input
+              ref={fileRef}
+              className="file-input"
+              type="file"
+              accept="image/*"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) void handleFile(file);
+                e.target.value = '';
+              }}
+            />
+          </>
         )}
-        {hint && (
+
+        {step === 'read' && (
           <div className="notice info" style={{ marginTop: 12 }}>
-            {hint}
+            Читаем код как есть — пробуем исходный кадр и улучшенные варианты…
           </div>
         )}
-        {!cameraAvailable && (
-          <div className="notice info" style={{ marginTop: 12 }}>
-            Камера в браузере доступна только по <strong>https</strong> (или на самом компьютере по
-            localhost). С телефона по http — загрузите фото или откройте сайт по защищённому адресу.
-          </div>
-        )}
-        {photoError && (
-          <div className="notice danger" style={{ marginTop: 12 }}>
-            {photoError}
-          </div>
-        )}
-        {sharpness !== null && (
-          <div className="hint" style={{ marginTop: 8 }}>
-            {sharpness < 30
-              ? 'Кадр заметно размыт — распознавание может не удаться.'
-              : 'Резкость кадра в норме.'}
-          </div>
-        )}
-      </div>
 
-      <div className="card">
-        <h2>Восстановление по подсказкам</h2>
-        <p className="hint">
-          Если код не читается («контрольная сумма не сошлась»), введите известные значения — они
-          помогут исправить ошибки в коде. GTIN подставляется как достоверное значение, по
-          серийному номеру проверяется результат.
-        </p>
-        <div className="field-grid">
-          <label className="field">
-            <span>GTIN</span>
-            <input
-              type="text"
-              value={gtin}
-              onChange={(e) => setGtin(e.target.value)}
-              inputMode="numeric"
-              placeholder="03760001043051"
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-            />
-          </label>
-          <label className="field">
-            <span>Серийный номер (SN)</span>
-            <input
-              type="text"
-              value={sn}
-              onChange={(e) => setSn(e.target.value)}
-              placeholder="22AYW17AP2P6H"
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-            />
-          </label>
-          <label className="field">
-            <span>Серия</span>
-            <input
-              type="text"
-              value={series}
-              onChange={(e) => setSeries(e.target.value)}
-              placeholder="VX0046"
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-            />
-          </label>
-          <label className="field">
-            <span>Дата изготовления</span>
-            <input
-              type="text"
-              value={dateMade}
-              onChange={(e) => setDateMade(e.target.value)}
-              placeholder="07-2025"
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-            />
-          </label>
-          <label className="field">
-            <span>Годен до</span>
-            <input
-              type="text"
-              value={dateExp}
-              onChange={(e) => setDateExp(e.target.value)}
-              placeholder="07-2028"
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-            />
-          </label>
-        </div>
-        <p className="hint">
-          Чем больше полей заполнено, тем короче неизвестная часть кода — тем больше слов
-          Reed-Solomon способен восстановить точно. Крипто-хвост (91)/(92) считается по
-          контрольным словам ECC, без знания алгоритма подписи.
-        </p>
-        <button className="btn primary" style={{ marginTop: 10 }} onClick={runRecovery} disabled={busy}>
-          {busy ? 'Восстанавливаем…' : 'Восстановить код'}
-        </button>
-        <button
-          className="btn"
-          style={{ marginTop: 10, marginLeft: 8 }}
-          onClick={runDeepSearch}
-          disabled={busy || deep.state.running}
-        >
-          {deep.state.running ? 'Ищем…' : 'Глубокий поиск'}
-        </button>
+        {step === 'hints' && (
+          <>
+            <div className="field-grid" style={{ marginTop: 12 }}>
+              <label className="field">
+                <span>GTIN</span>
+                <input
+                  type="text"
+                  value={gtin}
+                  onChange={(e) => setGtin(e.target.value)}
+                  inputMode="numeric"
+                  placeholder="04660153658471"
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                />
+              </label>
+              <label className="field">
+                <span>Серийный номер (SN)</span>
+                <input
+                  type="text"
+                  value={sn}
+                  onChange={(e) => setSn(e.target.value)}
+                  placeholder="000006JLIGQDQ"
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                />
+              </label>
+            </div>
+            <p className="hint" style={{ marginTop: 10 }}>
+              GTIN подставляется в код как достоверное значение, по серийному номеру проверяется
+              результат. Крипто-хвост (91)/(92) считается по контрольным словам ECC — без знания
+              алгоритма подписи. Без подписи код не считается восстановленным.
+            </p>
+            <div className="button-row" style={{ marginTop: 10 }}>
+              <button className="btn primary" onClick={runRecovery} disabled={busy}>
+                {busy ? 'Восстанавливаем…' : 'Восстановить по GTIN и SN'}
+              </button>
+              <button className="btn" onClick={restart} disabled={busy}>
+                Другой кадр
+              </button>
+            </div>
+          </>
+        )}
+
+        {step === 'deep' && (
+          <div style={{ marginTop: 12 }}>
+            <p className="hint">
+              Глубокий поиск перебирает варианты сетки — находит трудночитаемые и сильно
+              повреждённые коды, но идёт долго. Поиск идёт в отдельном потоке, его можно прервать.
+            </p>
+            <div className="button-row" style={{ marginTop: 10 }}>
+              <button
+                className="btn primary"
+                onClick={runDeepSearch}
+                disabled={busy || deep.state.running}
+              >
+                {deep.state.running ? 'Ищем…' : 'Глубокий поиск'}
+              </button>
+              <button className="btn" onClick={restart} disabled={busy || deep.state.running}>
+                Другой кадр
+              </button>
+            </div>
+          </div>
+        )}
+
         {deep.state.running && deep.state.progress && (
           <div className="deep-progress">
             <div className="deep-bar">
@@ -472,9 +430,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
                 style={{
                   width: `${
                     deep.state.progress.total
-                      ? Math.round(
-                          (deep.state.progress.done / deep.state.progress.total) * 100,
-                        )
+                      ? Math.round((deep.state.progress.done / deep.state.progress.total) * 100)
                       : 0
                   }%`,
                 }}
@@ -491,14 +447,38 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
             </button>
           </div>
         )}
-        {!deep.state.running && deep.state.problems.length > 0 && (
+
+        {scanner.error && (
           <div className="notice warn" style={{ marginTop: 12 }}>
-            Глубокий поиск: {deep.state.problems[0]}
+            {scanner.error}
+          </div>
+        )}
+        {hint && (
+          <div className="notice info" style={{ marginTop: 12 }}>
+            {hint}
+          </div>
+        )}
+        {!cameraAvailable && step === 'frame' && (
+          <div className="notice info" style={{ marginTop: 12 }}>
+            Камера в браузере доступна только по <strong>https</strong> (или на самом компьютере по
+            localhost). С телефона по http — загрузите фото или откройте сайт по защищённому адресу.
+          </div>
+        )}
+        {photoError && (
+          <div className="notice danger" style={{ marginTop: 12 }}>
+            {photoError}
           </div>
         )}
         {recoveryNote && (
           <div className="notice info" style={{ marginTop: 12 }}>
             {recoveryNote}
+          </div>
+        )}
+        {sharpness !== null && (
+          <div className="hint" style={{ marginTop: 8 }}>
+            {sharpness < 30
+              ? 'Кадр заметно размыт — распознавание может не удаться.'
+              : 'Резкость кадра в норме.'}
           </div>
         )}
       </div>
