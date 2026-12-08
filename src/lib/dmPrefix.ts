@@ -9,7 +9,7 @@
 
 import { bySize, wordModulesOf } from './dm';
 import { knownPrefixVariants, type RecoveryHints } from './dmRecover';
-import { otsu, pointAt, sampleAt, type Frame, type SymbolCorners } from './pixels';
+import { pointAt, sampleAt, type Frame, type SymbolCorners } from './pixels';
 
 /** Один известный бит: где стоит модуль и каким он должен быть. */
 export interface PrefixBit {
@@ -46,11 +46,43 @@ export function prefixBits(size: number, hints: RecoveryHints): PrefixBit[][] {
 }
 
 /**
- * Доля совпавших битов известной части: 0..1.
+ * Корреляция Пирсона между отсчётами и ожидаемыми битами: -1..1.
  *
- * Порог берётся по самим отсчётам: настоящая сетка даёт чёткое разделение
- * на бумагу и чернила, случайная — нет. Поэтому у случайной гипотезы доля
- * совпадений около половины, а у настоящей — близко к единице.
+ * Доля совпавших бит после порога не годится: сдвиг сетки на пол-модуля
+ * почти не меняет её — настоящая сетка не отличается от сдвинутой, и доводка
+ * геометрии останавливается не там. Корреляция к такому сдвигу чувствительна:
+ * отсчёты «разъезжаются» по модулям, и связь с ожидаемым рисунком падает.
+ */
+function correlation(values: Float64Array, bits: ArrayLike<number>): number {
+  const n = values.length;
+  if (n < 4) return 0;
+  let sumV = 0;
+  let sumB = 0;
+  for (let i = 0; i < n; i += 1) {
+    sumV += values[i];
+    sumB += bits[i];
+  }
+  const meanV = sumV / n;
+  const meanB = sumB / n;
+  let cov = 0;
+  let varV = 0;
+  let varB = 0;
+  for (let i = 0; i < n; i += 1) {
+    const dv = values[i] - meanV;
+    const db = bits[i] - meanB;
+    cov += dv * db;
+    varV += dv * dv;
+    varB += db * db;
+  }
+  if (!varV || !varB) return 0;
+  return cov / Math.sqrt(varV * varB);
+}
+
+/**
+ * Совпадение с известной частью кода: корреляция отсчётов с ожидаемыми
+ * битами, 0..1.
+ *
+ * У настоящей сетки связь близка к единице, у случайной — около нуля.
  */
 export function prefixAgreement(
   frame: Frame,
@@ -66,17 +98,56 @@ export function prefixAgreement(
   let best = 0;
   for (const group of bits) {
     const values = new Float64Array(group.length);
+    const expected = new Float64Array(group.length);
     for (let i = 0; i < group.length; i += 1) {
       const bit = group[i];
       const [x, y] = pointAt(corners, (bit.col + 0.5) / size, (bit.row + 0.5) / size);
       values[i] = sampleAt(frame, x, y, win);
+      // Яркость: чем темнее, тем меньше значение. Поэтому «модуль должен быть
+      // тёмным» — это ожидаемое значение 0.
+      expected[i] = 1 - bit.bit;
     }
-    const threshold = otsu(values);
-    let same = 0;
-    for (let i = 0; i < group.length; i += 1) {
-      if ((values[i] < threshold ? 1 : 0) === group[i].bit) same += 1;
-    }
-    best = Math.max(best, same / group.length);
+    best = Math.max(best, correlation(values, expected));
+  }
+  return best;
+}
+
+/**
+ * Поворот квада на четверть: углы меняются местами по кругу.
+ *
+ * Детектор не всегда знает, как повёрнут символ: квад, собранный из
+ * finder-шаблона, начало может оказаться в любой из четырёх сторон. Поэтому
+ * совпадение с известной частью кода ищется по всем четырём поворотам.
+ */
+export function rotateCorners(corners: SymbolCorners, turns: number): SymbolCorners {
+  let out = corners;
+  for (let i = 0; i < ((turns % 4) + 4) % 4; i += 1) {
+    out = {
+      topLeft: out.bottomLeft,
+      topRight: out.topLeft,
+      bottomRight: out.topRight,
+      bottomLeft: out.bottomRight,
+    };
+  }
+  return out;
+}
+
+/**
+ * Совпадение с известной частью кода по лучшему из четырёх поворотов квада.
+ *
+ * Дешевле, чем полная доводка: годится, чтобы отобрать гипотезы.
+ */
+export function prefixAgreementBest(
+  frame: Frame,
+  corners: SymbolCorners,
+  size: number,
+  bits: PrefixBit[][],
+): number {
+  if (!bits.length) return 0;
+  let best = 0;
+  for (let turns = 0; turns < 4; turns += 1) {
+    const agreement = prefixAgreement(frame, rotateCorners(corners, turns), size, bits);
+    if (agreement > best) best = agreement;
   }
   return best;
 }
@@ -117,16 +188,19 @@ function transformCorners(corners: SymbolCorners, fit: Similarity): SymbolCorner
 }
 
 /**
- * Подгонка геометрии символа по известной части кода.
+ * Доводка геометрии символа по известной части кода.
  *
  * Углы, найденные детектором, задают квад приблизительно: длина края
  * измеряется по сплошной полосе, а на размытом снимке полоса обрывается —
  * и модуль выходит крупнее или мельче настоящего. Известная часть кода даёт
  * точную опору: её модули должны лечь на свои места.
  *
- * Подбираются масштаб, поворот и сдвиг квада. Возвращается лучший квад и доля
- * совпавших битов: она и служит оценкой — у настоящей сетки она близка к
- * единице, у случайной — около половины.
+ * Сначала выбирается поворот квада, при котором известная часть читается,
+ * потом геометрия доводится спуском по координатам: масштаб, поворот и
+ * сдвиг. Шаг уменьшается, пока настройка даёт выигрыш.
+ *
+ * Возвращается лучший квад и доля совпавших битов: она и служит оценкой — у
+ * настоящей сетки она близка к единице, у случайной — около половины.
  */
 export function fitCornersByPrefix(
   frame: Frame,
@@ -136,39 +210,58 @@ export function fitCornersByPrefix(
 ): { corners: SymbolCorners; agreement: number } {
   const bits = prefixBits(size, hints);
   if (!bits.length) return { corners, agreement: 0 };
-  let best = { corners, agreement: prefixAgreement(frame, corners, size, bits) };
-  const start = best.agreement;
 
-  const tryFit = (fit: Similarity): void => {
-    const trial = transformCorners(best.corners, fit);
-    const agreement = prefixAgreement(frame, trial, size, bits);
-    if (agreement > best.agreement) best = { corners: trial, agreement };
-  };
+  // 1. Поворот квада: у настоящего символа известная часть читается только
+  //    в одной из четырёх ориентаций.
+  let turns = 0;
+  let bestAgreement = 0;
+  for (let t = 0; t < 4; t += 1) {
+    const agreement = prefixAgreement(frame, rotateCorners(corners, t), size, bits);
+    if (agreement > bestAgreement) {
+      bestAgreement = agreement;
+      turns = t;
+    }
+  }
+  let best = rotateCorners(corners, turns);
 
-  // Крупный шаг: масштаб, поворот и сдвиг.
-  for (const scale of [0.75, 0.85, 0.95, 1.05, 1.15]) {
-    for (const rotation of [-12, -6, 0, 6, 12]) {
-      for (const dx of [-16, 0, 16]) {
-        for (const dy of [-16, 0, 16]) {
-          tryFit({ scale, rotation, dx, dy });
+  // 2. Доводка геометрии. Шаг сдвига — по модулю символа: на мелком символе
+  //    и на крупном пиксель значит разное.
+  const module = Math.hypot(
+    best.topRight.x - best.topLeft.x,
+    best.topRight.y - best.topLeft.y,
+  ) / size;
+  const steps: { scale: number; rotation: number; shift: number }[] = [
+    { scale: 0.06, rotation: 5, shift: Math.max(2, module * 0.6) },
+    { scale: 0.03, rotation: 2, shift: Math.max(1, module * 0.3) },
+    { scale: 0.012, rotation: 1, shift: Math.max(0.5, module * 0.12) },
+  ];
+  for (const step of steps) {
+    let moved = true;
+    let guard = 0;
+    while (moved && guard < 10) {
+      moved = false;
+      guard += 1;
+      const trials: Similarity[] = [
+        { scale: 1 + step.scale, rotation: 0, dx: 0, dy: 0 },
+        { scale: 1 - step.scale, rotation: 0, dx: 0, dy: 0 },
+        { scale: 1, rotation: step.rotation, dx: 0, dy: 0 },
+        { scale: 1, rotation: -step.rotation, dx: 0, dy: 0 },
+        { scale: 1, rotation: 0, dx: step.shift, dy: 0 },
+        { scale: 1, rotation: 0, dx: -step.shift, dy: 0 },
+        { scale: 1, rotation: 0, dx: 0, dy: step.shift },
+        { scale: 1, rotation: 0, dx: 0, dy: -step.shift },
+      ];
+      for (const fit of trials) {
+        const trial = transformCorners(best, fit);
+        const agreement = prefixAgreement(frame, trial, size, bits);
+        if (agreement > bestAgreement + 1e-9) {
+          bestAgreement = agreement;
+          best = trial;
+          moved = true;
         }
       }
     }
   }
 
-  // Мелкий шаг вокруг лучшего.
-  const base = best;
-  for (const scale of [0.9, 0.95, 1, 1.05, 1.1]) {
-    for (const rotation of [-6, -3, 0, 3, 6]) {
-      for (const dx of [-8, -4, 0, 4, 8]) {
-        for (const dy of [-8, -4, 0, 4, 8]) {
-          const trial = transformCorners(base.corners, { scale, rotation, dx, dy });
-          const agreement = prefixAgreement(frame, trial, size, bits);
-          if (agreement > best.agreement) best = { corners: trial, agreement };
-        }
-      }
-    }
-  }
-
-  return best.agreement > start ? best : { corners, agreement: start };
+  return { corners: best, agreement: bestAgreement };
 }

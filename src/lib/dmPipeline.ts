@@ -332,5 +332,11 @@ export function recoverFromDetector(
       if (report.problems.length && !problems.length) problems.push(...report.problems);
     }
   }
-  return { code: null, problems, tried };
+  return {
+    code: null,
+    problems: problems.length
+      ? problems
+      : ['Код не восстановлен: на кадре не нашлось символа, который можно прочитать.'],
+    tried,
+  };
 }

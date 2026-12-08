@@ -6,7 +6,9 @@
  * и все гипотезы детектора на каждый размер.
  *
  * Перебор длинный, поэтому он разбит на три хода:
- * 1. **поиск символа** — детектор даёт гипотезы сетки по размерам;
+ * 1. **поиск символа** — детектор даёт гипотезы сетки по размерам, в двух
+ *    режимах: строгом (точных, но мало) и свободном (много, зато находит
+ *    символ, повёрнутый так, что finder-шаблона не видно);
  * 2. **разведка** — гипотезы отбираются по известной части кода, и геометрия
  *    уточняется по ней же: на повреждённом снимке структура символа читается
  *    плохо, а известное начало кода видно;
@@ -19,7 +21,7 @@
 import { bySize, wordModulesOf, type SymbolInfo } from './dm';
 import { detectCandidatesBySize, SIZE_PRIORITY } from './dmDetect';
 import { normalizeGrid } from './dmLocal';
-import { fitCornersByPrefix, prefixAgreement, prefixBits } from './dmPrefix';
+import { fitCornersByPrefix, prefixAgreementBest, prefixBits } from './dmPrefix';
 import {
   knownPrefixVariants,
   matrixFromValues,
@@ -250,6 +252,8 @@ export function runDeepSearch(
   const report = (progress: DeepProgress): void => options.onProgress?.(progress);
 
   // 1. Гипотезы детектора — по каждому размеру символа.
+  //    Строгий режим даёт немного точных гипотез, свободный — много, зато
+  //    находит символ, повёрнутый так, что finder-шаблона не видно.
   report({
     done: 0,
     total: 0,
@@ -258,7 +262,10 @@ export function runDeepSearch(
     elapsedMs: 0,
     etaMs: null,
   });
-  const groups = [...detectCandidatesBySize(frame, sizes, { budgetMs: 20000, fit: 'none' })];
+  const groups = [
+    ...detectCandidatesBySize(frame, sizes, { budgetMs: 20000, fit: 'structure', fitTop: 24 }),
+    ...detectCandidatesBySize(frame, sizes, { budgetMs: 20000, fit: 'none', loose: true }),
+  ];
   const total = groups.reduce((sum, [, list]) => sum + Math.min(list.length, hypotheses), 0);
 
   // 2. Разведка: по каждому размеру отбираем гипотезы по известной части
@@ -273,7 +280,9 @@ export function runDeepSearch(
     const ranked = candidates
       .map((candidate) => ({
         candidate,
-        agreement: bits.length ? prefixAgreement(frame, candidate.corners, size, bits) : 0,
+        agreement: bits.length
+          ? prefixAgreementBest(frame, candidate.corners, size, bits)
+          : candidate.score,
       }))
       .sort((a, b) => b.agreement - a.agreement || b.candidate.score - a.candidate.score);
 
@@ -281,23 +290,23 @@ export function runDeepSearch(
       if (options.isCancelled?.()) break;
       // Геометрия уточняется по известной части кода: длина края на размытом
       // снимке меряется неточно, и модуль выходит крупнее или мельче настоящего.
-      const corners = bits.length
-        ? fitCornersByPrefix(frame, item.candidate.corners, size, hints!).corners
-        : item.candidate.corners;
+      const fitted = bits.length
+        ? fitCornersByPrefix(frame, item.candidate.corners, size, hints!)
+        : { corners: item.candidate.corners, agreement: item.candidate.score };
       best.push({
         size,
         du: 0,
         dv: 0,
-        score: item.agreement,
-        corners,
-        prefix: item.agreement,
+        score: fitted.agreement,
+        corners: fitted.corners,
+        prefix: fitted.agreement,
       });
       done += 1;
       report({
         done,
         total,
         phase: 'разведка',
-        current: `размер ${size}, совпадение ${(item.agreement * 100).toFixed(0)}%`,
+        current: `размер ${size}, совпадение ${(fitted.agreement * 100).toFixed(0)}%`,
         elapsedMs: Date.now() - startedAt,
         etaMs: estimateEta(done, total, Date.now() - startedAt),
       });
@@ -354,5 +363,10 @@ export function runDeepSearch(
     elapsedMs: Date.now() - startedAt,
     etaMs: 0,
   });
-  return { code: null, problems };
+  return {
+    code: null,
+    problems: problems.length
+      ? problems
+      : ['Глубокий поиск не нашёл читаемого символа: повреждений слишком много или код на кадре не найден.'],
+  };
 }

@@ -15,7 +15,16 @@
 
 import { bySize, symbolWidth, type SymbolInfo } from './dm';
 import { scoreCells, structureCells } from './dmScore';
-import { binarizeAdaptive, luma, project, type Binary, type Frame, type Point, type SymbolCorners } from './pixels';
+import {
+  binarize,
+  binarizeAdaptive,
+  luma,
+  project,
+  type Binary,
+  type Frame,
+  type Point,
+  type SymbolCorners,
+} from './pixels';
 
 /** Квадратные размеры символов Data Matrix ECC200. */
 const SIZES = [10, 12, 14, 16, 18, 20, 22, 24, 26, 32, 36, 40, 44, 48, 52];
@@ -25,13 +34,13 @@ const MIN_EDGE = 12;
 
 /**
  * Минимальная длина сплошного бега в направлении оси, по которому ищется угол
- * finder-шаблона.
+ * finder-шаблона: в строгом режиме — как у края, в свободном — короче.
  *
  * Угол сплошной полосы шириной в один модуль виден по осям только коротким
- * отрезком: у повёрнутого на 45° символа это всего несколько пикселей. Поэтому
- * требование к длине бега ниже, чем к длине самого края.
+ * отрезком: у повёрнутого на 45° символа это всего несколько пикселей.
  */
-const MIN_RUN = 5;
+const MIN_RUN_STRICT = MIN_EDGE;
+const MIN_RUN_LOOSE = 5;
 
 /** Оценка ниже которой сетка не считается символом. */
 const MIN_SCORE = 0.5;
@@ -47,7 +56,26 @@ const ANGLE_MAX = 45;
  * и обход обрывается на первом же разрыве — край выходит втрое короче
  * настоящего, и размер символа определяется неверно.
  */
-const MAX_GAP = 10;
+const MAX_GAP_STRICT = 3;
+const MAX_GAP_LOOSE = 10;
+
+/**
+ * Режим поиска символа.
+ *
+ * Строгий — как раньше: угол finder-шаблона ищется по длинным бегам, край
+ * обходится без больших разрывов, бинаризация общая. На ровном снимке так
+ * надёжнее, а гипотез выходит мало — их можно перебрать.
+ *
+ * Свободный — для трудных снимков: бег короче (у повёрнутого на 45° символа
+ * полоса шириной в модуль видна по осям лишь несколькими пикселями), разрывы
+ * на краю терпимые, порог локальный, а две полосы finder-шаблона не могут
+ * совпасть. Гипотез выходит много, поэтому отбирать их приходится по известной
+ * части кода, а не по структуре символа.
+ */
+export interface DetectOptions {
+  /** Свободный режим: короткие беги, большие разрывы, локальный порог. */
+  loose?: boolean;
+}
 
 /** Насколько ищем углы при подгонке под перспективу (пиксели). */
 const FIT_RANGE = 40;
@@ -122,7 +150,13 @@ interface Corner {
   kind: number;
 }
 
-function findCorners(runs: Runs, dark: Uint8Array, w: number, h: number): Corner[] {
+function findCorners(
+  runs: Runs,
+  dark: Uint8Array,
+  w: number,
+  h: number,
+  minRun: number,
+): Corner[] {
   const out: Corner[] = [];
   for (let y = 0; y < h; y += 1) {
     for (let x = 0; x < w; x += 1) {
@@ -134,16 +168,16 @@ function findCorners(runs: Runs, dark: Uint8Array, w: number, h: number): Corner
       const u = runs.up[i];
       // Угол — начало обоих отрезков (или их конец — по ориентации).
       // Из-за наклона символа начало может отличаться на пару пикселей.
-      if (l <= 3 && u <= 3 && r >= MIN_RUN && d >= MIN_RUN) {
+      if (l <= 3 && u <= 3 && r >= minRun && d >= minRun) {
         out.push({ x: x - l + 1, y: y - u + 1, kind: 0 });
       }
-      if (r <= 3 && u <= 3 && l >= MIN_RUN && d >= MIN_RUN) {
+      if (r <= 3 && u <= 3 && l >= minRun && d >= minRun) {
         out.push({ x: x + r - 1, y: y - u + 1, kind: 1 });
       }
-      if (l <= 3 && d <= 3 && r >= MIN_RUN && u >= MIN_RUN) {
+      if (l <= 3 && d <= 3 && r >= minRun && u >= minRun) {
         out.push({ x: x - l + 1, y: y + d - 1, kind: 2 });
       }
-      if (r <= 3 && d <= 3 && l >= MIN_RUN && u >= MIN_RUN) {
+      if (r <= 3 && d <= 3 && l >= minRun && u >= minRun) {
         out.push({ x: x + r - 1, y: y + d - 1, kind: 3 });
       }
     }
@@ -185,6 +219,7 @@ function walkEdge(
   y0: number,
   axisX: number,
   axisY: number,
+  maxGap: number,
   exclude?: Point,
 ): Edge | null {
   const found: Edge[] = [];
@@ -210,7 +245,7 @@ function walkEdge(
         length = step2;
       } else {
         gap += 1;
-        if (gap > MAX_GAP) break;
+        if (gap > maxGap) break;
       }
     }
     if (length >= MIN_EDGE) found.push({ dir: { x: dx, y: dy }, len: length });
@@ -379,14 +414,22 @@ export interface SymbolCandidate {
  * budgetMs — ограничение по времени: на шумном кадре углов тысячи, и полный
  * перебор не нужен — глубокий поиск идёт по самым правдоподобным.
  */
-export function detectCandidates(frame: Frame, limit = 5, budgetMs = 0): SymbolCandidate[] {
-  const { dark, width, height } = binarizeAdaptive(frame);
+export function detectCandidates(
+  frame: Frame,
+  limit = 5,
+  budgetMs = 0,
+  options: DetectOptions = {},
+): SymbolCandidate[] {
+  const loose = options.loose === true;
+  const minRun = loose ? MIN_RUN_LOOSE : MIN_RUN_STRICT;
+  const maxGap = loose ? MAX_GAP_LOOSE : MAX_GAP_STRICT;
+  const { dark, width, height } = loose ? binarizeAdaptive(frame) : binarize(frame);
   const runs = computeRuns(dark, width, height);
   const plane = lumaPlane(frame);
   const found: SymbolCandidate[] = [];
   const startedAt = Date.now();
 
-  for (const corner of dedupeCorners(findCorners(runs, dark, width, height))) {
+  for (const corner of dedupeCorners(findCorners(runs, dark, width, height, minRun))) {
     if (budgetMs && Date.now() - startedAt > budgetMs) break;
     const horizontal = walkEdge(
       dark,
@@ -396,6 +439,7 @@ export function detectCandidates(frame: Frame, limit = 5, budgetMs = 0): SymbolC
       corner.y,
       corner.kind === 1 || corner.kind === 3 ? -1 : 1,
       0,
+      maxGap,
     );
     const vertical = walkEdge(
       dark,
@@ -405,8 +449,11 @@ export function detectCandidates(frame: Frame, limit = 5, budgetMs = 0): SymbolC
       corner.y,
       0,
       corner.kind === 2 || corner.kind === 3 ? -1 : 1,
-      // Вторая полоса finder-шаблона перпендикулярна первой.
-      horizontal?.dir,
+      maxGap,
+      // Вторая полоса finder-шаблона перпендикулярна первой: при повороте
+      // символа на 45° обе попадают в один диапазон поиска, и без запрета
+      // символ вырождается в отрезок.
+      loose ? horizontal?.dir : undefined,
     );
     if (!horizontal || !vertical) continue;
     // Один край может быть закрыт грязью — тогда длину берём у другого.
@@ -543,7 +590,7 @@ const FIT_STEP_FAST = 8;
  * (считать его на каждый кандидат слишком дорого).
  */
 export function fitCornersFast(frame: Frame, grid: Grid, binary?: Binary): Grid {
-  const { dark, width, height } = binary ?? binarizeAdaptive(frame);
+  const { dark, width, height } = binary ?? binarize(frame);
   const si = bySize(grid.size);
   let corners = grid.corners;
   let score = scoreOfFast(dark, width, height, corners, si);
@@ -627,6 +674,14 @@ export interface SizeCandidatesOptions {
    * уточняют по известной части кода, это дешевле и точнее.
    */
   fit?: 'structure' | 'none';
+  /** Свободный режим детектора: короткие беги, большие разрывы, локальный порог. */
+  loose?: boolean;
+  /**
+   * Сколько лучших гипотез подгонять по структуре. Остальные остаются как есть:
+   * подгонка дорогая, а в глубоком поиске гипотезы отбираются по известной
+   * части кода, а не по структуре.
+   */
+  fitTop?: number;
 }
 
 /**
@@ -646,9 +701,9 @@ export function* detectCandidatesBySize(
   sizes: number[],
   options: SizeCandidatesOptions = {},
 ): Generator<[number, FittedCandidate[]]> {
-  const { budgetMs = 1200, squareness = 0.15, moduleRange = [2, 12], fit = 'structure' } = options;
-  const all = detectCandidates(frame, Number.MAX_SAFE_INTEGER);
-  const binary = binarizeAdaptive(frame);
+  const { budgetMs = 1200, squareness = 0.15, moduleRange = [2, 12], fit = 'structure', loose = false, fitTop = 0 } = options;
+  const all = detectCandidates(frame, Number.MAX_SAFE_INTEGER, 0, { loose });
+  const binary = loose ? binarizeAdaptive(frame) : binarize(frame);
   const raw = new Map<number, SymbolCandidate[]>();
   for (const candidate of all) {
     const list = raw.get(candidate.grid.size);
@@ -661,14 +716,20 @@ export function* detectCandidatesBySize(
     if (!list) continue;
     const started = Date.now();
     const fitted: FittedCandidate[] = [];
+    let fittedCount = 0;
     for (const candidate of list) {
-      if (fit === 'structure' && Date.now() - started > budgetMs) break;
+      // Без ограничения числа подгонок бюджет обрывает перебор: как раньше.
+      if (fit === 'structure' && fitTop <= 0 && Date.now() - started > budgetMs) break;
       if (!insideFrame(candidate.grid.corners, frame)) continue;
       const shape = shapeOf(candidate.grid.corners);
       // Символ квадратный: края finder-шаблона должны быть одной длины.
       if (shape.square > squareness) continue;
       if (shape.module < moduleRange[0] || shape.module > moduleRange[1]) continue;
-      if (fit === 'none') {
+      const skipped =
+        fit === 'none' ||
+        (fitTop > 0 && fittedCount >= fitTop) ||
+        (fitTop > 0 && Date.now() - started > budgetMs);
+      if (skipped) {
         // Без подгонки: геометрию потом уточняют по известной части кода.
         fitted.push({
           corners: candidate.grid.corners,
@@ -679,6 +740,7 @@ export function* detectCandidatesBySize(
         continue;
       }
       const fast = fitCornersFast(frame, candidate.grid, binary);
+      fittedCount += 1;
       fitted.push({
         corners: fast.corners,
         size,
