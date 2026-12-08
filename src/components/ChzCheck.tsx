@@ -9,7 +9,7 @@ interface ChzCheckProps {
 
 type State = 'idle' | 'busy' | 'done' | 'error';
 
-/** Проверка кода в «Честном знаке» через прокси. */
+/** Проверка кода в «Честном знаке». */
 export default function ChzCheck({ code }: ChzCheckProps) {
   const [state, setState] = useState<State>('idle');
   const [result, setResult] = useState<ChzResult | null>(null);
@@ -44,7 +44,7 @@ export default function ChzCheck({ code }: ChzCheckProps) {
         )}
       </div>
       <p className="hint" style={{ marginTop: 8 }}>
-        Код отправляется на прокси и проверяется в государственной системе маркировки.
+        Код отправляется и проверяется в государственной системе маркировки.
       </p>
       <button className="btn primary" style={{ marginTop: 10 }} onClick={run} disabled={state === 'busy'}>
         {state === 'busy' ? 'Проверяем…' : 'Проверить в «Честном знаке»'}

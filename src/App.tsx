@@ -1,9 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import GeneratorTab from './components/GeneratorTab';
 import ParseView from './components/ParseView';
 import ScannerTab, { type ScannedCode } from './components/ScannerTab';
 import { analyze } from './lib/analyze';
+import { reloadForUpdate, setupServiceWorker } from './lib/pwa';
 import { APP_VERSION } from './version';
 
 type Tab = 'scan' | 'parse' | 'generate';
@@ -18,6 +19,12 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('scan');
   const [code, setCode] = useState<ScannedCode | null>(null);
   const [seed, setSeed] = useState<string | undefined>(undefined);
+  const [updateReady, setUpdateReady] = useState(false);
+
+  // Service worker: в проде следит за новой сборкой и предлагает обновиться.
+  useEffect(() => {
+    setupServiceWorker({ onReady: () => setUpdateReady(true) });
+  }, []);
 
   const analysis = useMemo(
     () =>
@@ -43,6 +50,15 @@ export default function App() {
 
   return (
     <>
+      {updateReady && (
+        <div className="update-bar">
+          <span>Доступно обновление приложения</span>
+          <button className="btn primary" onClick={reloadForUpdate}>
+            Обновить
+          </button>
+        </div>
+      )}
+
       <header className="app-header">
         <h1>Data Matrix · Честный знак</h1>
         <p>Сканирование, разбор кода и генерация Data Matrix — прямо в браузере</p>

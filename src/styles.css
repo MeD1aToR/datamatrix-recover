@@ -577,6 +577,26 @@ label.field > span {
   opacity: 0.75;
 }
 
+/* Плашка «доступно обновление» — над шапкой, чтобы её было видно сразу. */
+.update-bar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 16px;
+  background: var(--accent-soft, #e8f1fc);
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+  font-size: 0.85rem;
+}
+
+.update-bar .btn {
+  flex: none;
+}
+
 @media (min-width: 720px) {
   .app-main {
     padding: 20px 20px 40px;

@@ -1,6 +1,7 @@
-/** Проверка кода маркировки через прокси к публичному API «Честного знака».
+/**
+ * Проверка кода маркировки через сервис проверки публичного API «Честного знака».
  *
- * Адрес прокси приходит из сборки: VITE_CHZ_PROXY_URL (секрет GitHub Actions).
+ * Адрес сервиса приходит из сборки: VITE_CHZ_PROXY_URL (секрет GitHub Actions).
  * В коде приложения адрес не хранится.
  */
 
@@ -46,7 +47,7 @@ export function normalizeCode(code: string): string {
 export async function checkMarking(code: string, codeType = 'datamatrix'): Promise<ChzResult> {
   const url = proxyUrl();
   if (!url) {
-    throw new Error('Проверка в «Честном знаке» не настроена: адрес прокси не задан при сборке.');
+    throw new Error('Проверка в «Честном знаке» не настроена в этой сборке.');
   }
 
   let resp: Response;
@@ -57,7 +58,7 @@ export async function checkMarking(code: string, codeType = 'datamatrix'): Promi
       body: JSON.stringify({ code: normalizeCode(code), codeType }),
     });
   } catch (e) {
-    throw new Error(`Прокси недоступен: ${(e as Error).message}`);
+    throw new Error(`Проверка недоступна: ${(e as Error).message}`);
   }
 
   const text = await resp.text();
@@ -65,7 +66,7 @@ export async function checkMarking(code: string, codeType = 'datamatrix'): Promi
   try {
     data = JSON.parse(text) as Record<string, unknown>;
   } catch {
-    throw new Error(`Прокси вернул не-JSON (HTTP ${resp.status}).`);
+    throw new Error(`Сервис проверки вернул не-JSON (HTTP ${resp.status}).`);
   }
 
   const error = data.error;
