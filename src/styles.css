@@ -577,8 +577,103 @@ label.field > span {
   opacity: 0.75;
 }
 
-/* Плашка «доступно обновление» — над шапкой, чтобы её было видно сразу. */
-.update-bar {
+/* Карточка статуса в «Честном знаке». */
+.chz-eyebrow {
+  font-size: 0.7rem;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-bottom: 8px;
+}
+
+.chz-state {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  font-size: 1.05rem;
+  font-weight: 700;
+}
+
+.chz-state.ok {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.chz-state.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.chz-state.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.chz-state.info {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.chz-mark {
+  font-size: 1.15rem;
+  line-height: 1;
+}
+
+.chz-lead {
+  margin: 12px 0 0;
+  font-size: 0.92rem;
+}
+
+.chz-advice {
+  margin: 10px 0 0;
+  font-size: 0.88rem;
+  color: var(--text-muted);
+}
+
+.chz-name {
+  margin-top: 14px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  font-weight: 600;
+}
+
+.chz-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 10px 20px;
+  margin-top: 14px;
+}
+
+.chz-label {
+  display: block;
+  font-size: 0.68rem;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.chz-value {
+  display: block;
+  font-weight: 600;
+  margin-top: 2px;
+}
+
+.chz-more {
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.chz-stamp {
+  margin-top: 14px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+/* Плашка «доступно обновление» — над шапкой, чтобы её было видно сразу. */.update-bar {
   position: sticky;
   top: 0;
   z-index: 30;
