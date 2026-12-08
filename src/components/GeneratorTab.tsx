@@ -1,13 +1,8 @@
 import { useMemo, useState } from 'react';
 
 import { buildSymbol, bySize, smallestSizeFor, symbolHeight, symbolWidth } from '../lib/dm';
-import {
-  encodeAscii,
-  gs1ToBytes,
-  parseGs1Flexible,
-  parseGs1Notation,
-  type Gs1Element,
-} from '../lib/gs1';
+import { encodeHighLevel, type EncodeMode } from '../lib/dmEncode';
+import { gs1ToBytes, parseGs1Flexible, parseGs1Notation, type Gs1Element } from '../lib/gs1';
 import { matrixToPdf, matrixToPngBlob, matrixToSvg } from '../lib/render';
 import { matrixToZpl } from '../lib/zpl';
 import { downloadBlob, downloadText } from '../lib/download';
@@ -20,30 +15,33 @@ type InputMode = 'notation' | 'element';
 
 const MODULE_SIZES = [0.25, 0.5, 0.8, 1.0];
 const SYMBOL_SIZES = [26, 32, 36, 40, 44, 48, 52];
+const ENCODE_MODES: { mode: EncodeMode; title: string }[] = [
+  { mode: 'auto', title: 'Авто' },
+  { mode: 'ascii', title: 'ASCII' },
+];
 
 interface BuildResult {
   matrix: number[][];
   size: number;
   codewordCount: number;
   dataBytes: number;
+  /** Режимы кодирования, использованные в символе. */
+  modeName: string;
   /** Читаемая строка под кодом. */
   elementString: string;
 }
 
-function build(
-  elements: Gs1Element[],
-  sizeChoice: number | 'auto',
-  fnc1Separators: boolean,
-): BuildResult {
+function build(elements: Gs1Element[], sizeChoice: number | 'auto', mode: EncodeMode): BuildResult {
   const bytes = gs1ToBytes(elements);
-  const codewords = encodeAscii(bytes, { fnc1First: true, fnc1Separators });
-  const size = sizeChoice === 'auto' ? smallestSizeFor(codewords.length) : sizeChoice;
-  const si = bySize(size);
+  // GS1: FNC1 в первой позиции, разделители групп — тоже FNC1 (GS1 General Specifications).
+  const encoded = encodeHighLevel(bytes, { gs1: true, mode });
+  const size = sizeChoice === 'auto' ? smallestSizeFor(encoded.codewords.length) : sizeChoice;
   return {
-    matrix: buildSymbol(codewords, si),
+    matrix: buildSymbol(encoded.codewords, bySize(size)),
     size,
-    codewordCount: codewords.length,
+    codewordCount: encoded.codewords.length,
     dataBytes: bytes.length,
+    modeName: encoded.modeName,
     elementString: elements.map((e) => (e.ai ? `(${e.ai})${e.value}` : e.value)).join(' '),
   };
 }
@@ -57,7 +55,7 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
   const [input, setInput] = useState(initialContent ?? '');
   const [sizeChoice, setSizeChoice] = useState<number | 'auto'>('auto');
   const [moduleMm, setModuleMm] = useState(0.5);
-  const [fnc1Separators, setFnc1Separators] = useState(false);
+  const [encodeMode, setEncodeMode] = useState<EncodeMode>('auto');
   const [printerDpi, setPrinterDpi] = useState(203);
 
   const { result, error } = useMemo<{ result: BuildResult | null; error: string | null }>(() => {
@@ -68,11 +66,11 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
           ? parseGs1Notation(input.trim())
           : parseGs1Flexible(input.trim()).elements.filter((e) => e.ai !== '');
       if (!elements.length) throw new Error('не найдено ни одной группы AI');
-      return { result: build(elements, sizeChoice, fnc1Separators), error: null };
+      return { result: build(elements, sizeChoice, encodeMode), error: null };
     } catch (e) {
       return { result: null, error: (e as Error).message };
     }
-  }, [input, mode, sizeChoice, fnc1Separators]);
+  }, [input, mode, sizeChoice, encodeMode]);
 
   const svgMarkup = useMemo(
     () => (result ? matrixToSvg(result.matrix, { moduleMm, quiet: 4, responsive: true }) : ''),
@@ -205,23 +203,23 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
         </label>
 
         <label className="field">
-          <span>Разделитель групп в символе</span>
+          <span>Режим кодирования (ISO 16022)</span>
           <div className="chip-row">
-            <button
-              className="chip"
-              aria-pressed={!fnc1Separators}
-              onClick={() => setFnc1Separators(false)}
-            >
-              GS (0x1D)
-            </button>
-            <button
-              className="chip"
-              aria-pressed={fnc1Separators}
-              onClick={() => setFnc1Separators(true)}
-            >
-              FNC1 (232)
-            </button>
+            {ENCODE_MODES.map((m) => (
+              <button
+                key={m.mode}
+                className="chip"
+                aria-pressed={encodeMode === m.mode}
+                onClick={() => setEncodeMode(m.mode)}
+              >
+                {m.title}
+              </button>
+            ))}
           </div>
+          <p className="hint" style={{ marginTop: 6 }}>
+            «Авто» выбирает режим по ISO 16022 — символ получается минимального размера.
+            Разделитель групп всегда FNC1, как требует GS1.
+          </p>
         </label>
 
         <label className="field">
@@ -255,6 +253,10 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
             <div className="kv">
               <span>Режим</span>
               <span>GS1 (FNC1 в первой позиции) · ]d2</span>
+            </div>
+            <div className="kv">
+              <span>Кодирование</span>
+              <span>{result.modeName}</span>
             </div>
             <div className="kv">
               <span>Данные</span>

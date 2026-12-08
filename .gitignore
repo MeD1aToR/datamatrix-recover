@@ -3,6 +3,7 @@ dist
 dist-ssr
 .vite
 *.local
+.tmp-dm
 
 # wasm копируется скриптом scripts/copy-wasm.mjs при сборке
 public/wasm

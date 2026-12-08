@@ -412,7 +412,23 @@ export function encodeLowLevel(placementMatrix: number[][], si: SymbolInfo): num
 /** Кодовое слово заполнения (PAD) ISO 16022. */
 export const PAD = 129;
 
-/** Полный символ по кодовым словам данных; недостающие заполняются PAD (129). */
+/**
+ * Заполнение свободных кодовых слов по ISO 16022: первый — PAD (129),
+ * остальные — псевдослучайная последовательность 253.
+ */
+export function padCodewords(codewords: number[], capacity: number): number[] {
+  const out = [...codewords];
+  if (out.length < capacity) out.push(PAD);
+  while (out.length < capacity) {
+    const position = out.length + 1;
+    const pseudoRandom = ((149 * position) % 253) + 1;
+    const temp = PAD + pseudoRandom;
+    out.push(temp <= 254 ? temp : temp - 254);
+  }
+  return out;
+}
+
+/** Полный символ по кодовым словам данных; недостающие заполняются по ISO 16022 (PAD + randomize253). */
 export function buildSymbol(dataCodewords: number[], si: SymbolInfo): number[][] {
   if (dataCodewords.length > si.dataCapacity) {
     throw new Error(
@@ -420,8 +436,7 @@ export function buildSymbol(dataCodewords: number[], si: SymbolInfo): number[][]
         `(ёмкость ${si.dataCapacity})`,
     );
   }
-  const data = [...dataCodewords];
-  while (data.length < si.dataCapacity) data.push(PAD);
+  const data = padCodewords(dataCodewords, si.dataCapacity);
   const stream = encodeEcc200(data, si);
   const pm = bitMatrixFromCodewords(stream, dataWidth(si), dataHeight(si));
   if (!pm) throw new Error('поток кодовых слов не помещается в сетку размещения');
