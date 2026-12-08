@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
 import { enhanceVariants, estimateSharpness } from '../lib/preprocess';
@@ -12,6 +12,7 @@ import {
   type RecoveredResult,
 } from '../lib/scan';
 import { useCameraScanner } from '../hooks/useCameraScanner';
+import { useDeepSearch } from '../hooks/useDeepSearch';
 import type { ReadResult } from 'zxing-wasm/reader';
 
 export interface ScannedCode {
@@ -97,6 +98,30 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     getHints: hints,
     onRecovered: handleRecovered,
   });
+
+  /** Глубокий поиск: перебор сеток в отдельном потоке, с прогрессом. */
+  const deep = useDeepSearch();
+
+  // Найденный глубоким поиском код показываем как обычное восстановление.
+  useEffect(() => {
+    const found = deep.state.code;
+    if (!found) return;
+    onCode(
+      toRecoveredCode(
+        {
+          text: found.text,
+          gs1: found.gs1,
+          mode: found.mode,
+          errors: found.errors,
+          size: found.size,
+          confirmed: found.confirmed,
+          partial: found.partial,
+          note: found.note,
+        },
+        lastPhotoRef.current ? 'file' : 'camera',
+      ),
+    );
+  }, [deep.state.code]);
 
   /** Камера в браузере доступна только в защищённом контексте (https или localhost). */
   const cameraAvailable = window.isSecureContext;
@@ -269,6 +294,17 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     } finally {
       setBusy(false);
     }
+  };
+
+  /** Глубокий поиск: перебор всех вариантов сетки, если обычное восстановление не справилось. */
+  const runDeepSearch = () => {
+    const frame = lastPhotoRef.current ?? scanner.capture();
+    if (!frame) {
+      setRecoveryNote('Нет кадра: загрузите фото кода или включите камеру.');
+      return;
+    }
+    setRecoveryNote(null);
+    deep.start(frame, hints());
   };
 
   return (
@@ -451,6 +487,46 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         <button className="btn primary" style={{ marginTop: 10 }} onClick={runRecovery} disabled={busy}>
           {busy ? 'Восстанавливаем…' : 'Восстановить код'}
         </button>
+        <button
+          className="btn"
+          style={{ marginTop: 10, marginLeft: 8 }}
+          onClick={runDeepSearch}
+          disabled={busy || deep.state.running}
+        >
+          {deep.state.running ? 'Ищем…' : 'Глубокий поиск'}
+        </button>
+        {deep.state.running && deep.state.progress && (
+          <div className="deep-progress">
+            <div className="deep-bar">
+              <div
+                className="deep-bar-fill"
+                style={{
+                  width: `${
+                    deep.state.progress.total
+                      ? Math.round(
+                          (deep.state.progress.done / deep.state.progress.total) * 100,
+                        )
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+            <div className="hint">
+              {deep.state.progress.phase}: {deep.state.progress.current}
+              {deep.state.progress.etaMs !== null && deep.state.progress.etaMs > 0
+                ? ` · осталось примерно ${Math.max(1, Math.round(deep.state.progress.etaMs / 1000))} с`
+                : ''}
+            </div>
+            <button className="btn" onClick={deep.cancel}>
+              Прервать
+            </button>
+          </div>
+        )}
+        {!deep.state.running && deep.state.problems.length > 0 && (
+          <div className="notice warn" style={{ marginTop: 12 }}>
+            Глубокий поиск: {deep.state.problems[0]}
+          </div>
+        )}
         {recoveryNote && (
           <div className="notice info" style={{ marginTop: 12 }}>
             {recoveryNote}

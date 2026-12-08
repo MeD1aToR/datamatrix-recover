@@ -554,6 +554,32 @@ label.field > span {
   display: inline-block;
 }
 
+/* Глубокий поиск: полоса прогресса с оценкой времени. */
+.deep-progress {
+  margin-top: 12px;
+}
+
+.deep-bar {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.deep-bar-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+.deep-progress .hint {
+  margin-top: 6px;
+}
+
+.deep-progress .btn {
+  margin-top: 8px;
+}
+
 @keyframes spin {
   to {
     transform: rotate(360deg);
