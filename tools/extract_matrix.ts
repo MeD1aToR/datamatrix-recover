@@ -174,7 +174,7 @@ function extract(): number[][] {
 }
 
 const matrix = extract();
-const stream = [...readFileSync(new URL('../src/lib/__tests__/fixtures/restored_stream.bin', import.meta.url))];
+const stream = [...readFileSync(new URL('./fixtures/restored_stream.bin', import.meta.url))];
 const { matrix: ref } = buildSymbolFromStream(stream, bySize(n));
 
 let diff = 0;

@@ -20,10 +20,8 @@ sys.path.insert(0, HERE)
 
 import dm  # noqa: E402
 
-# Поток кодовых слов эталона лежит рядом с тестами.
-STREAM_PATH = os.path.join(
-    HERE, "..", "src", "lib", "__tests__", "fixtures", "restored_stream.bin"
-)
+# Поток кодовых слов эталона лежит рядом с инструментами.
+STREAM_PATH = os.path.join(HERE, "fixtures", "restored_stream.bin")
 
 CONTENT_GS1 = "(01)04660153658471(21)000006JLIGQDQ(91)EE11(92)DlquiZFgBK2KzY6h27x9DEcd3lWoPra4bvovNY/tfbk="
 

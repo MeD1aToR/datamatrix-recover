@@ -69,7 +69,7 @@ function matrixToPng(matrix: number[][], modulePx: number, quiet: number): Buffe
 }
 
 const stream = Array.from(
-  readFileSync(new URL('../src/lib/__tests__/fixtures/restored_stream.bin', import.meta.url)),
+  readFileSync(new URL('./fixtures/restored_stream.bin', import.meta.url)),
 );
 const { matrix } = buildSymbolFromStream(stream, bySize(36));
 const png = matrixToPng(matrix, 12, 4);

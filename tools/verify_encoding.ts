@@ -33,7 +33,7 @@ while (i < CONTENT.length) {
 console.log(`слов данных: ${words.length}`);
 console.log(words.join(' '));
 
-const stream = [...readFileSync(new URL('../src/lib/__tests__/fixtures/restored_stream.bin', import.meta.url))];
+const stream = [...readFileSync(new URL('./fixtures/restored_stream.bin', import.meta.url))];
 const si = bySize(36);
 const ref = stream.slice(0, si.dataCapacity);
 
