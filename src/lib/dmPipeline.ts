@@ -22,17 +22,17 @@
 import { bySize, type SymbolInfo } from './dm';
 import { detectCandidatesBySize, fitCorners, SIZE_PRIORITY } from './dmDetect';
 import {
-  calibrateByKnown,
+  calibratePhase,
   collectCandidates,
   digitWords,
-  matrixFromValues,
   MAX_CANDIDATES,
   prefixMismatch,
   prefixProbes,
-  readMatrixWithHints,
+  readingsForValues,
   sampleGrid,
-  topPerSize,
+  spreadPerSize,
   windowRadius,
+  readMatrixWithHints,
   type Frame,
   type GridCandidate,
   type RecoveredCode,
@@ -134,8 +134,10 @@ export function recoverPipeline(
   }
 
   /** Калибровка сдвига по известным полям — один раз на размер символа. */
-  const calibration = new Map<number, { du: number; dv: number } | null>();
+  const calibration = new Map<number, { du: number; dv: number }>();
   const problems: string[] = [];
+  /** Доля неверных битов в известной части кода: лучшее из прочитанных. */
+  let bestErrorRate: number | null = null;
 
   /** Пробует один способ восстановления по списку сеток. */
   const tryStage = (
@@ -152,7 +154,7 @@ export function recoverPipeline(
       let dv = candidate.dv;
       if ((stage === 'structure' || stage === 'hints' || stage === 'soft') && hints?.gtin) {
         if (!calibration.has(candidate.size)) {
-          calibration.set(candidate.size, calibrateByKnown(frame, corners, candidate.size, hints));
+          calibration.set(candidate.size, calibratePhase(frame, corners, candidate.size, hints));
         }
         const shifted = calibration.get(candidate.size);
         if (shifted) {
@@ -160,6 +162,8 @@ export function recoverPipeline(
           dv = shifted.dv;
         }
       }
+      // Сетка читается с подбором ширины окна локальных уровней: на снимке с
+      // перепадом освещения общее деление на чёрное и белое не годится.
       const values = sampleGrid(
         frame,
         corners,
@@ -168,16 +172,37 @@ export function recoverPipeline(
         dv,
         windowRadius(corners, candidate.size),
       );
-      const matrix = matrixFromValues(values, candidate.size);
-      const result = readMatrixWithHints(matrix, candidate.size, values, hints, stage);
-      if (result.code) {
-        // Из нескольких прочитанных кодов берём тот, где ошибок меньше:
-        // сетка, смещённая на пол-модуля, тоже иногда «читается», но хуже.
-        if (!best || result.code.errors < best.errors) best = result.code;
-        if (best.errors === 0) break;
-        continue;
+      const readings = readingsForValues(values, candidate.size, hints);
+      for (const reading of readings) {
+        if (
+          reading.errorRate !== null &&
+          (bestErrorRate === null || reading.errorRate < bestErrorRate)
+        ) {
+          bestErrorRate = reading.errorRate;
+        }
       }
-      if (result.problems.length && !problems.length) problems.push(...result.problems);
+      // Ширина окна — гипотеза: на чистом снимке подходит любая, на размытом —
+      // узкая. Обычное чтение дёшево, поэтому перебираем все; дорогие стадии
+      // берут лучший вариант (по известной части кода или по структуре).
+      const variants = stage === 'plain' ? readings : readings.slice(0, 1);
+      for (const reading of variants) {
+        const result = readMatrixWithHints(
+          reading.matrix,
+          candidate.size,
+          values,
+          hints,
+          stage,
+        );
+        if (result.code) {
+          // Из нескольких прочитанных кодов берём тот, где ошибок меньше:
+          // сетка, смещённая на пол-модуля, тоже иногда «читается», но хуже.
+          if (!best || result.code.errors < best.errors) best = result.code;
+          if (best.errors === 0) break;
+          continue;
+        }
+        if (result.problems.length && !problems.length) problems.push(...result.problems);
+      }
+      if (best && best.errors === 0) break;
     }
     if (best) {
       stages.push({
@@ -199,26 +224,28 @@ export function recoverPipeline(
     return { code: null, problems };
   };
 
-  // 1. Обычное чтение — по всем найденным сеткам.
-  const plain = tryStage('plain', candidates.slice(0, MAX_CANDIDATES));
+  // 1. Обычное чтение — по лучшей сетке каждого размера: настоящий размер
+  //    символа заранее неизвестен, и общий отбор по оценке структуры его
+  //    выкидывает.
+  const plain = tryStage('plain', spreadPerSize(candidates, MAX_CANDIDATES));
   if (plain.code) return { ...plain, stages, ms: Date.now() - startedAt };
 
   // 2. Структурное восстановление — по лучшим сеткам каждого размера:
   //    перебор длин дорогой, но настоящий размер символа не обязан быть
   //    первым по оценке структуры.
   if (hints?.gtin) {
-    const structure = tryStage('structure', topPerSize(candidates));
+    const structure = tryStage('structure', spreadPerSize(candidates, 12));
     if (structure.code) return { ...structure, stages, ms: Date.now() - startedAt };
   }
 
   // 3. Подстановка введённого GTIN.
   if (hints?.gtin) {
-    const byHints = tryStage('hints', topPerSize(candidates));
+    const byHints = tryStage('hints', spreadPerSize(candidates, 12));
     if (byHints.code) return { ...byHints, stages, ms: Date.now() - startedAt };
   }
 
   // 4. Стирания подозрительных слов.
-  const byErasures = tryStage('erasures', candidates.slice(0, MAX_CANDIDATES));
+  const byErasures = tryStage('erasures', spreadPerSize(candidates, MAX_CANDIDATES));
   if (byErasures.code) return { ...byErasures, stages, ms: Date.now() - startedAt };
 
   // 5. Мягкое чтение: вероятности модулей, стирание по неуверенности и
@@ -226,14 +253,28 @@ export function recoverPipeline(
   //    повреждён частично: целиком стёртый хвост уже не вычитывается по ECC,
   //    а вот частично повреждённый — вычитывается.
   //    Стадия дорогая, поэтому берём только лучшие сетки.
-  const bySoft = tryStage('soft', topPerSize(candidates, 2, 6));
+  const bySoft = tryStage('soft', spreadPerSize(candidates, 8));
   if (bySoft.code) return { ...bySoft, stages, ms: Date.now() - startedAt };
 
   // Код не восстановлен: без криптографической подписи результат не выдаётся.
+  //
+  // Диагностика: по известной части кода видно, насколько снимок читается.
+  // Проценты неверных битов говорят владельцу больше, чем общие слова про
+  // «повреждения»: из них ясно, нужен ли новый снимок. Причина может быть
+  // две — размытие снимка или повреждение самого символа, поэтому в тексте
+  // обе, а не одна из них.
+  const blur: string[] = [];
+  if (bestErrorRate !== null && bestErrorRate > 0.08) {
+    blur.push(
+      `Прочитано неточно: ${(bestErrorRate * 100).toFixed(0)} % модулей символа ` +
+        `(в норме — меньше 5 %). Снимок размыт или символ повреждён — ` +
+        'переснимите ближе и ровнее, при ровном свете.',
+    );
+  }
   return {
     code: null,
-    problems: problems.length
-      ? problems
+    problems: [...blur, ...problems].length
+      ? [...blur, ...problems]
       : ['Восстановить не удалось: повреждений слишком много или код на кадре не найден.'],
     stages,
     ms: Date.now() - startedAt,
