@@ -5,6 +5,7 @@ import { enhanceVariants, estimateSharpness } from '../lib/preprocess';
 import {
   decodeErrorHint,
   isDecoded,
+  isGs1,
   readDataMatrix,
   recoverDataMatrix,
   type RecoveredResult,
@@ -83,8 +84,22 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   const [sharpness, setSharpness] = useState<number | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const [recoveryNote, setRecoveryNote] = useState<string | null>(null);
+  /** Текущий рабочий кадр: его сканер обрабатывает прямо сейчас. */
+  const [preview, setPreview] = useState<ImageData | null>(null);
+  const [previewName, setPreviewName] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
   const lastPhotoRef = useRef<ImageData | null>(null);
+  const previewRef = useRef<HTMLCanvasElement>(null);
+
+  /** Рисуем текущий кадр, чтобы было видно, с чем работает сканер. */
+  useEffect(() => {
+    const canvas = previewRef.current;
+    if (!canvas || !preview) return;
+    canvas.width = preview.width;
+    canvas.height = preview.height;
+    const ctx = canvas.getContext('2d');
+    if (ctx) ctx.putImageData(preview, 0, 0);
+  }, [preview]);
 
   /** Подсказки, введённые пользователем: помогают исправить ошибки. */
   const hints = useCallback((): RecoveryHints => {
@@ -161,6 +176,8 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
 
       setSharpness(estimateSharpness(imageData));
       lastPhotoRef.current = imageData;
+      setPreview(imageData);
+      setPreviewName(file.name);
 
       // Сначала исходный кадр, затем улучшенные варианты и разные бинаризаторы.
       const variants = [
@@ -179,6 +196,21 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           const found = results.find(isDecoded);
           if (found) {
             onCode(toCode(found, 'file'));
+            // Код прочитан, но без режима GS1 (]d2): zxing-cpp не умеет ставить
+            // FNC1 в первую позицию, поэтому читает его обычным текстом. Для
+            // «Честного знака» такой код не подходит, а с GTIN и SN из этикетки
+            // приложение восстанавливает настоящий код — с подписью. Значит,
+            // переходим к вводу подсказок сами, без лишнего клика.
+            if (!isGs1(found)) {
+              setPhotoNote({
+                text:
+                  'Код прочитан, но как обычный текст — без режима GS1 (метка FNC1). ' +
+                  'Введите GTIN и серийный номер с этикетки: по ним код восстанавливается ' +
+                  'в настоящем виде, вместе с криптографической подписью.',
+                kind: 'warn',
+              });
+              setStep('hints');
+            }
             return;
           }
           failure = results.find((r) => r.error) ?? failure;
@@ -276,6 +308,9 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     setStep('frame');
     setPhotoNote(null);
     setRecoveryNote(null);
+    setPreview(null);
+    setPreviewName('');
+    lastPhotoRef.current = null;
   };
 
   return (
@@ -431,6 +466,24 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
               <button className="btn" onClick={restart} disabled={busy || deep.state.running}>
                 Другой кадр
               </button>
+            </div>
+          </div>
+        )}
+
+        {preview && (
+          <div style={{ marginTop: 12 }}>
+            <canvas
+              ref={previewRef}
+              style={{
+                width: '100%',
+                maxHeight: 280,
+                objectFit: 'contain',
+                borderRadius: 8,
+                background: '#f2f0ec',
+              }}
+            />
+            <div className="hint" style={{ marginTop: 6 }}>
+              Текущий рабочий кадр{previewName ? ` (${previewName})` : ''} — сканер работает с ним.
             </div>
           </div>
         )}
