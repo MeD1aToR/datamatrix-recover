@@ -52,7 +52,7 @@ interface SymbolRepairPickerProps {
   onDone: (marks: ModuleRef[]) => void;
 }
 
-/** Сколько слов подсвечиваем как подозрительные. */
+/** Сколько подозрительных слов показываем на картинке. */
 const SUGGESTED_WORDS = 18;
 
 export default function SymbolRepairPicker({
@@ -102,16 +102,27 @@ export default function SymbolRepairPicker({
     [corners, moduleSize, frame.width, frame.height],
   );
 
-  /** Модули слов-подозреваемых. */
+  /**
+   * Подозрительные слова, которые человек ещё не отметил.
+   *
+   * Отмеченные слова показываются отдельно (красным), поэтому из подсветки
+   * они убраны: иначе собственные отметки не разглядеть.
+   */
+  const suspects = useMemo(() => {
+    if (!plan) return [] as number[];
+    const marked = new Set(wordsForModules(size, marks));
+    return plan.suspects.filter((word) => !marked.has(word));
+  }, [plan, marks, size]);
+
+  /** Модули слов-подозреваемых: их подсвечиваем оранжевым. */
   const suggested = useMemo(() => {
-    if (!plan) return new Set<number>();
     const modules = wordModulesOf(bySize(size));
     const out = new Set<number>();
-    for (const word of plan.suspects.slice(0, SUGGESTED_WORDS)) {
+    for (const word of suspects.slice(0, SUGGESTED_WORDS)) {
       for (const [row, col] of modules[word] ?? []) out.add(row * size + col);
     }
     return out;
-  }, [plan, size]);
+  }, [suspects, size]);
 
   /** Служебные модули: finder-шаблоны и контрольные гребёнки. */
   const service = useMemo(() => {
@@ -251,6 +262,34 @@ export default function SymbolRepairPicker({
   );
 
   const markedWords = wordsForModules(size, marks);
+  /** Сколько слов можно стереть: столько контрольных слов у символа. */
+  const erasable = plan?.erasable ?? bySize(size).errorCodewords;
+  /** Превышен ли предел стираний. */
+  const overLimit = markedWords.length > erasable;
+  /** Сколько слов не сошлось при обычном чтении; null — код не читается вовсе. */
+  const readErrors = plan?.errors ?? null;
+
+  /**
+   * Отметить подозрительные слова: стереть их все разом.
+   *
+   * Вручную отмечать сотни модулей не нужно — достаточно одного нажатия,
+   * а человек добавляет отметки лишь там, где видит повреждение сам.
+   */
+  const markSuspects = useCallback(() => {
+    const modules = wordModulesOf(bySize(size));
+    const room = Math.max(0, erasable - markedWords.length);
+    const merged = [...marks];
+    const seen = new Set(marks.map(([row, col]) => `${row},${col}`));
+    for (const word of suspects.slice(0, room)) {
+      for (const [row, col] of modules[word] ?? []) {
+        const key = `${row},${col}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push([row, col]);
+      }
+    }
+    onMarksChange(merged);
+  }, [erasable, markedWords.length, marks, onMarksChange, suspects, size]);
 
   return (
     <div style={{ marginTop: 12 }}>
@@ -277,18 +316,44 @@ export default function SymbolRepairPicker({
       />
       <div className="hint" style={{ marginTop: 6 }}>
         Отмечено модулей: {marks.length}, слов: {markedWords.length}. Предел
-        Reed-Solomon — 42 слова, больше стереть нельзя.
+        Reed-Solomon — {erasable} слова, больше стереть нельзя.
+        {plan && plan.suspects.length > 0 && ` Подозрительных слов всего: ${plan.suspects.length}.`}
+        {readErrors !== null
+          ? ` Обычное чтение Reed-Solomon даёт ${readErrors} неверных слов.`
+          : ' Reed-Solomon не читает код совсем: неверных слов больше, чем он исправляет.'}
       </div>
+      {overLimit && (
+        <div className="notice warn" style={{ marginTop: 8 }}>
+          Отмечено {markedWords.length} слов, а стереть можно {erasable}. Уберите
+          лишние отметки — иначе починка не запустится.
+        </div>
+      )}
+      {readErrors === null && (
+        <div className="notice warn" style={{ marginTop: 8 }}>
+          На кадре повреждений больше, чем Reed-Solomon исправляет: он справится
+          с {Math.floor(erasable / 2)} словами, стереть можно {erasable}. Если
+          повреждений и стёртых слов вместе больше — этот кадр починить нельзя,
+          нужен второй кадр, реставрация.
+        </div>
+      )}
       <div className="button-row" style={{ marginTop: 10 }}>
         <BusyButton
           className="btn primary"
           busy={running}
           busyText="Починяем…"
-          disabled={!marks.length}
+          disabled={!marks.length || overLimit}
           onClick={() => onDone(marks)}
         >
           Починить
         </BusyButton>
+        <button
+          className="btn"
+          onClick={markSuspects}
+          disabled={!suspects.length || overLimit}
+          title="Отметить слова, которые приложение считает испорченными"
+        >
+          Отметить подозрительные{suspects.length ? ` (${suspects.length})` : ''}
+        </button>
         <button className="btn" onClick={() => onMarksChange([])} disabled={!marks.length}>
           Сбросить
         </button>

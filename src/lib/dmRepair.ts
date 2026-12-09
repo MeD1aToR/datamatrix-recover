@@ -38,7 +38,7 @@ import {
 } from './dmRecover';
 import { normalizeGrid } from './dmLocal';
 import { base64Codewords, paddingScore } from './dmLayout';
-import { reedSolomonDecodeWithErasures } from './rs';
+import { reedSolomonDecode, reedSolomonDecodeWithErasures } from './rs';
 
 /** Модуль символа: строка и столбец. */
 export type ModuleRef = [number, number];
@@ -71,6 +71,10 @@ export interface RepairPlan {
   risk: Float64Array;
   /** Слова, отмеченные человеком. */
   marked: number[];
+  /** Сколько слов не сошлось при обычном чтении; null — код не читается вовсе. */
+  errors: number | null;
+  /** Сколько слов можно стереть: столько контрольных слов у символа. */
+  erasable: number;
 }
 
 /** Настройки починки. */
@@ -297,11 +301,15 @@ export function repairPlan(
     ? [...knownPrefixVariants(options.hints)].sort((a, b) => b.length - a.length)[0]
     : [];
   const start = paddingStart(candidate.words, si.dataCapacity);
+  // Сколько слов не сошлось при обычном чтении: это и есть цена починки.
+  const decoded = reedSolomonDecode(candidate.words, si);
   return {
     size,
     suspects: rankSuspects(candidate, modules, size, head.length, start, si.dataCapacity),
     risk: moduleRisk(candidate, size),
     marked: markedWords(modules, options.marked ?? []),
+    errors: decoded ? decoded.errors : null,
+    erasable: si.errorCodewords,
   };
 }
 
@@ -329,12 +337,35 @@ export function repairSymbol(
     : [];
   const marks = markedWords(modules, options.marked ?? []);
 
+  // Отмечено больше, чем стереть можно: дальше считать бессмысленно, а
+  // человеку надо сказать об этом прямо, а не молча оставить его в никуда.
+  if (marks.length > limit) {
+    return {
+      code: null,
+      problems: [
+        `Отмечено ${marks.length} слов, а стереть можно ${limit}. ` +
+          'Уберите лишние отметки: каждая лишняя стирает место, которое ' +
+          'Reed-Solomon ещё мог бы исправить сам.',
+      ],
+      plan: {
+        size,
+        suspects: [],
+        risk: new Float64Array(size * size),
+        marked: marks,
+        errors: null,
+        erasable: limit,
+      },
+    };
+  }
+
   const candidates = repairCandidates(frame, corners, size, hints);
   const plan: RepairPlan = {
     size,
     suspects: [],
     risk: new Float64Array(size * size),
     marked: marks,
+    errors: null,
+    erasable: limit,
   };
   const problems: string[] = [];
 
@@ -343,6 +374,8 @@ export function repairSymbol(
       const start = paddingStart(candidate.words, capacity);
       plan.suspects = rankSuspects(candidate, modules, size, head.length, start, capacity);
       plan.risk = moduleRisk(candidate, size);
+      const decoded = reedSolomonDecode(candidate.words, si);
+      plan.errors = decoded ? decoded.errors : null;
     }
 
     // Начало заполнения: по совпадению с детерминированной последовательностью.
@@ -411,14 +444,18 @@ export function repairSymbol(
     }
   }
 
+  // Главное объяснение — с числами: сколько неверных слов и сколько можно стереть.
+  const detail =
+    plan.errors === null
+      ? `Починка не сошлась: повреждений больше, чем Reed-Solomon исправляет ` +
+        `(${Math.floor(limit / 2)} слова), а стереть можно ${limit}. ` +
+        'Этот кадр починить нельзя — добавьте второй кадр, реставрацию.'
+      : `Починка не сошлась: на кадре ${plan.errors} неверных слов. ` +
+        'Отметьте ещё повреждённые модули или добавьте второй кадр — реставрацию.';
+
   return {
     code: null,
-    problems: problems.length
-      ? problems
-      : [
-          'Починка не сошлась: Reed-Solomon не хватило отмеченных мест. ' +
-            'Отметьте ещё повреждённые модули или добавьте второй кадр — реставрацию.',
-        ],
+    problems: [detail, ...problems],
     plan,
   };
 }
