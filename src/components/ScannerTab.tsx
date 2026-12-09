@@ -20,6 +20,7 @@ import { usePairSearch } from '../hooks/usePairSearch';
 import { useRepair } from '../hooks/useRepair';
 import { detectCorners, scaleCorners } from '../lib/dmPairFrames';
 import type { ModuleRef } from '../lib/dmRepair';
+import BusyButton from './BusyButton';
 import PairRecovery from './PairRecovery';
 import SymbolCornersPicker from './SymbolCornersPicker';
 import SymbolRepairPicker from './SymbolRepairPicker';
@@ -96,7 +97,12 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   const [gtin, setGtin] = useState('');
   const [sn, setSn] = useState('');
   const [step, setStep] = useState<Step>('frame');
-  const [busy, setBusy] = useState(false);
+  /** Идёт ли чтение фото. */
+  const [reading, setReading] = useState(false);
+  /** Идёт ли восстановление кода. */
+  const [recovering, setRecovering] = useState(false);
+  /** Идёт ли подготовка починки: поиск символа и его размера. */
+  const [preparing, setPreparing] = useState(false);
   const [photoNote, setPhotoNote] = useState<{ text: string; kind: 'warn' | 'danger' } | null>(
     null,
   );
@@ -195,6 +201,19 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   const deep = useDeepSearch();
   /** Починка символа: отметка повреждённых мест, счёт в отдельном потоке. */
   const repair = useRepair();
+  /**
+   * Идёт ли хоть одна тяжёлая работа.
+   *
+   * Пока она идёт, кнопки заблокированы: иначе можно запустить вторую копию
+   * той же работы и получить вдвое больше нагрузки.
+   */
+  const busy =
+    reading ||
+    recovering ||
+    preparing ||
+    deep.state.running ||
+    pair.state.running ||
+    repair.state.running;
   /** Открыта ли разметка повреждённых мест. */
   const [repairTarget, setRepairTarget] = useState<{
     corners: SymbolCorners;
@@ -298,7 +317,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
 
   /** Шаг 2: чтение кадра как есть. Не прочиталось — идём к вводу GTIN и SN. */
   const handleFile = async (file: File) => {
-    setBusy(true);
+    setReading(true);
     setPhotoNote(null);
     setRecoveryNote(null);
     setStep('read');
@@ -380,7 +399,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       });
       setStep('hints');
     } finally {
-      setBusy(false);
+      setReading(false);
     }
   };
 
@@ -397,7 +416,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
 
   /** Шаг 3: восстановление по введённым GTIN и SN. */
   const runRecovery = async () => {
-    setBusy(true);
+    setRecovering(true);
     setRecoveryNote(null);
     try {
       const fromPhoto = lastPhotoRef.current;
@@ -431,7 +450,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       setRecoveryNote(`Не удалось восстановить код: ${(e as Error).message}`);
       setStep('deep');
     } finally {
-      setBusy(false);
+      setRecovering(false);
     }
   };
 
@@ -448,7 +467,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
 
   /** Второй кадр: реставрация размытого снимка. */
   const handlePairFile = async (file: File) => {
-    setBusy(true);
+    setReading(true);
     try {
       const bitmap = await createImageBitmap(file);
       const scale = Math.min(1, 1400 / Math.max(bitmap.width, bitmap.height));
@@ -471,7 +490,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     } catch (e) {
       setRecoveryNote(`Не удалось загрузить второй кадр: ${(e as Error).message}`);
     } finally {
-      setBusy(false);
+      setReading(false);
     }
   };
 
@@ -496,7 +515,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       setRecoveryNote('Нет второго кадра: выберите реставрацию размытого снимка.');
       return;
     }
-    setBusy(true);
+    setPreparing(true);
     setRecoveryNote(null);
     try {
       const frame = {
@@ -556,7 +575,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     } catch (e) {
       setRecoveryNote(`Не удалось запустить восстановление по двум кадрам: ${(e as Error).message}`);
     } finally {
-      setBusy(false);
+      setPreparing(false);
     }
   };
 
@@ -565,7 +584,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     const first = lastPhotoRef.current ?? cameraFrame;
     const corners = firstCorners();
     if (!first || !corners) return;
-    setBusy(true);
+    setRecovering(true);
     try {
       const report = recoverSymbolReport(
         { data: first.data, width: first.width, height: first.height },
@@ -596,7 +615,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           'Добавьте второй кадр — реставрацию.',
       );
     } finally {
-      setBusy(false);
+      setRecovering(false);
     }
   };
 
@@ -607,7 +626,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       setRecoveryNote('Нет кадра: загрузите фото кода или включите камеру.');
       return;
     }
-    setBusy(true);
+    setPreparing(true);
     setRecoveryNote(null);
     try {
       const manual = firstCorners();
@@ -651,7 +670,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     } catch (e) {
       setRecoveryNote(`Не удалось открыть починку: ${(e as Error).message}`);
     } finally {
-      setBusy(false);
+      setPreparing(false);
     }
   };
 
@@ -713,9 +732,15 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           {pickerTarget === 'second' ? 'Закрыть разметку' : 'Углы на реставрации'}
         </button>
         {manualFirst && (
-          <button className="btn primary" onClick={runManualCorners} disabled={busy}>
+          <BusyButton
+            className="btn primary"
+            onClick={runManualCorners}
+            busy={recovering}
+            busyText="Восстанавливаем…"
+            disabled={busy}
+          >
             Восстановить по указанным углам
-          </button>
+          </BusyButton>
         )}
       </div>
       {(manualFirst || manualSecond) && !pickerTarget && (
@@ -754,13 +779,14 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         стерет слова, к которым они относятся, и достроит код по контрольным словам.
       </div>
       <div className="button-row">
-        <button
-          className="btn"
+        <BusyButton
           onClick={() => void openRepair()}
+          busy={preparing}
+          busyText="Готовим…"
           disabled={busy || !(lastPhotoRef.current ?? cameraFrame)}
         >
           Починить вручную
-        </button>
+        </BusyButton>
       </div>
       {repairTarget && (lastPhotoRef.current ?? cameraFrame) && (
         <SymbolRepairPicker
@@ -770,6 +796,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           marks={repairMarks}
           onMarksChange={setRepairMarks}
           hints={hints()}
+          running={repair.state.running}
           onCancel={() => setRepairTarget(null)}
           onDone={runRepair}
         />
@@ -892,9 +919,14 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
                   </button>
                 </>
               )}
-              <button className="btn" onClick={() => fileRef.current?.click()} disabled={busy}>
-                {busy ? 'Обработка…' : 'Выбрать фото'}
-              </button>
+              <BusyButton
+                onClick={() => fileRef.current?.click()}
+                busy={reading}
+                busyText="Обработка…"
+                disabled={busy}
+              >
+                Выбрать фото
+              </BusyButton>
             </div>
             <input
               ref={fileRef}
@@ -951,9 +983,15 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
               алгоритма подписи. Без подписи код не считается восстановленным.
             </p>
             <div className="button-row" style={{ marginTop: 10 }}>
-              <button className="btn primary" onClick={runRecovery} disabled={busy}>
-                {busy ? 'Восстанавливаем…' : 'Восстановить по GTIN и SN'}
-              </button>
+              <BusyButton
+                className="btn primary"
+                onClick={runRecovery}
+                busy={recovering}
+                busyText="Восстанавливаем…"
+                disabled={busy}
+              >
+                Восстановить по GTIN и SN
+              </BusyButton>
               <button className="btn" onClick={restart} disabled={busy}>
                 Другой кадр
               </button>
@@ -970,13 +1008,15 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
               повреждённые коды, но идёт долго. Поиск идёт в отдельном потоке, его можно прервать.
             </p>
             <div className="button-row" style={{ marginTop: 10 }}>
-              <button
+              <BusyButton
                 className="btn primary"
                 onClick={runDeepSearch}
-                disabled={busy || deep.state.running}
+                busy={deep.state.running}
+                busyText="Ищем…"
+                disabled={busy}
               >
-                {deep.state.running ? 'Ищем…' : 'Глубокий поиск'}
-              </button>
+                Глубокий поиск
+              </BusyButton>
               <button className="btn" onClick={restart} disabled={busy || deep.state.running}>
                 Другой кадр
               </button>

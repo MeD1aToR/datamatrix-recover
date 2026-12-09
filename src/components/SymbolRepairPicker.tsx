@@ -5,6 +5,7 @@ import { repairPlan, wordsForModules, type ModuleRef, type RepairPlan } from '..
 import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
 import { structureCells } from '../lib/dmScore';
 import { pointAt, canvasPoint, symbolView } from '../lib/pixels';
+import BusyButton from './BusyButton';
 
 /**
  * Починка символа: отметка повреждённых мест на снимке.
@@ -43,6 +44,8 @@ interface SymbolRepairPickerProps {
   onMarksChange: (marks: ModuleRef[]) => void;
   /** Известные значения кода: GTIN, серийный номер. */
   hints?: RecoveryHints;
+  /** Идёт ли починка: кнопка показывает спиннер. */
+  running?: boolean;
   /** Отмена починки. */
   onCancel: () => void;
   /** Готово: отмеченные модули. */
@@ -59,6 +62,7 @@ export default function SymbolRepairPicker({
   marks,
   onMarksChange,
   hints,
+  running = false,
   onCancel,
   onDone,
 }: SymbolRepairPickerProps) {
@@ -276,13 +280,15 @@ export default function SymbolRepairPicker({
         Reed-Solomon — 42 слова, больше стереть нельзя.
       </div>
       <div className="button-row" style={{ marginTop: 10 }}>
-        <button
+        <BusyButton
           className="btn primary"
+          busy={running}
+          busyText="Починяем…"
           disabled={!marks.length}
           onClick={() => onDone(marks)}
         >
           Починить
-        </button>
+        </BusyButton>
         <button className="btn" onClick={() => onMarksChange([])} disabled={!marks.length}>
           Сбросить
         </button>

@@ -560,6 +560,19 @@ label.field > span {
   display: inline-block;
 }
 
+/* Спиннер в кнопке: видно, что работа идёт, и кнопка при этом заблокирована. */
+.btn .spinner {
+  width: 14px;
+  height: 14px;
+  margin-right: 6px;
+  vertical-align: -2px;
+}
+
+.btn.busy {
+  cursor: progress;
+  opacity: 0.85;
+}
+
 /* Глубокий поиск: полоса прогресса с оценкой времени. */
 .deep-progress {
   margin-top: 12px;

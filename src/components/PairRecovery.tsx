@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 
 import type { PairSearchProgress } from '../workers/pairSearch.worker';
+import BusyButton from './BusyButton';
 
 /**
  * Блок восстановления по двум кадрам.
@@ -63,9 +64,15 @@ export default function PairRecovery({
         <button className="btn" onClick={onChoose} disabled={disabled || running}>
           {hasSecond ? 'Выбрать другой' : 'Выбрать реставрацию'}
         </button>
-        <button className="btn primary" onClick={onRun} disabled={disabled || running || !hasSecond}>
-          {running ? 'Восстанавливаем…' : 'Восстановить по двум кадрам'}
-        </button>
+        <BusyButton
+          className="btn primary"
+          onClick={onRun}
+          busy={running}
+          busyText="Восстанавливаем…"
+          disabled={disabled || !hasSecond}
+        >
+          Восстановить по двум кадрам
+        </BusyButton>
       </div>
       {hasSecond && <div className="hint">Второй кадр: {secondName}</div>}
       {secondPreview}
