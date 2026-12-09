@@ -20,6 +20,7 @@
 
 import { wordModulesOf, type SymbolInfo } from './dm';
 import { detectCandidatesBySize, SIZE_PRIORITY } from './dmDetect';
+import { SHARPEN_SETTINGS, sharpen } from './dmDeconv';
 import { normalizeGrid } from './dmLocal';
 import { fitCornersByKnown, prefixBits, prefixGridAgreement, symbolAgreement } from './dmPrefix';
 import {
@@ -311,25 +312,65 @@ export function runDeepSearch(
   best.sort((a, b) => b.prefix - a.prefix || b.score - a.score);
   const top = best.slice(0, deepCount);
 
-  // 3. Разбор лучших сеток — со всеми стадиями восстановления.
+  // 3. Подбор компенсации размытия. Снимок бывает смазан, и тогда символ
+  //    читается наполовину: модули сливаются. Величину размытия никто заранее
+  //    не знает, поэтому перебираем варианты и оставляем тот, при котором
+  //    известная часть кода читается лучше всего.
+  const pairs: { grid: DeepGrid; setting: number; agreement: number }[] = [];
+  const shots = new Map<number, Frame>();
+  const shotOf = (setting: number): Frame => {
+    let shot = shots.get(setting);
+    if (!shot) {
+      const params = SHARPEN_SETTINGS[setting];
+      shot = params.sigma ? sharpen(frame, params.sigma, params.amount) : frame;
+      shots.set(setting, shot);
+    }
+    return shot;
+  };
+  SHARPEN_SETTINGS.forEach((_setting, index) => {
+    const shot = shotOf(index);
+    for (const grid of top) {
+      const refined = hints
+        ? fitCornersByKnown(shot, grid.corners, grid.size, hints)
+        : { corners: grid.corners, agreement: 0 };
+      const win = windowRadius(refined.corners, grid.size);
+      const values = sampleGrid(shot, refined.corners, grid.size, 0, 0, win);
+      const agreement = prefixGridAgreement(
+        values,
+        grid.size,
+        hints ? prefixBits(grid.size, hints) : [],
+      );
+      pairs.push({
+        grid: { ...grid, corners: refined.corners },
+        setting: index,
+        agreement,
+      });
+    }
+  });
+  pairs.sort((a, b) => b.agreement - a.agreement);
+  const candidates = pairs.slice(0, deepCount);
+
+  // 4. Разбор лучших сеток — со всеми стадиями восстановления.
   const stages = ['plain', 'structure', 'hints', 'erasures', 'soft'] as const;
-  const deepTotal = top.length * stages.length;
+  const deepTotal = candidates.length * stages.length;
   let deepDone = 0;
-  for (const raw of top) {
+  for (const pair of candidates) {
     if (options.isCancelled?.()) break;
     if (timeLimitMs && Date.now() - startedAt > timeLimitMs) break;
     report({
       done: total + deepDone,
       total: total + deepTotal,
       phase: 'разбор',
-      current: `размер ${raw.size}, сдвиг ${raw.du.toFixed(2)}/${raw.dv.toFixed(2)}`,
+      current: `размер ${pair.grid.size}, совпадение ${(pair.agreement * 100).toFixed(0)}%`,
       elapsedMs: Date.now() - startedAt,
       etaMs: estimateEta(deepDone, deepTotal, Date.now() - startedAt),
     });
+    const shot = shotOf(pair.setting);
+    const raw = pair.grid;
     // Доводка сетки по известному началу кода — точная сетка важнее эвристики.
-    const grid = calibrate ? calibrateGrid(frame, raw, hints) : raw;
+    const grid = calibrate ? calibrateGrid(shot, raw, hints) : raw;
     const win = windowRadius(grid.corners, grid.size);
-    const values = sampleGrid(frame, grid.corners, grid.size, grid.du, grid.dv, win);
+    const values = sampleGrid(shot, grid.corners, grid.size, grid.du, grid.dv, win);
     const matrix = matrixFromValues(values, grid.size);
     for (const stage of stages) {
       deepDone += 1;
