@@ -848,9 +848,16 @@ function recoverBySoft(
   setups.push({ received: [...codewords], protected: [] });
 
   for (const setup of setups) {
-    const candidates = softDecode(si, setup.received, probs, size, {
-      protectedWords: setup.protected,
-    });
+    // Сначала — с защитой подставленных слов. Если не сошлось, пробуем без
+    // защиты: подставленное слово может быть неверным (опечатка в
+    // серийном номере), и тогда Reed-Solomon его исправит, а содержимое
+    // всё равно будет проверено по введённым данным.
+    const candidates = [
+      ...softDecode(si, setup.received, probs, size, {
+        protectedWords: setup.protected,
+      }),
+      ...softDecode(si, setup.received, probs, size),
+    ];
     for (const candidate of candidates) {
       const decoded = decodeHighLevel(candidate.data);
       if (!decoded) continue;

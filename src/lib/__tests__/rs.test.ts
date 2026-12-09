@@ -83,4 +83,17 @@ describe('Исправление ошибок Reed-Solomon', () => {
     const res = reedSolomonDecodeWithErasures(damage(12), si, wrong);
     expect(res === null || res.codewords.length === stream.length).toBe(true);
   });
+
+  it('защищённое слово не исправляется: подсказка ошибочна', () => {
+    // Подставленное слово может оказаться неверным (опечатка в серийном
+    // номере). Пока слово защищено, Reed-Solomon его не трогает — и код не
+    // сходится. Поэтому приложение повторяет попытку без защиты.
+    const damaged = damage(12);
+    const protectedWords = [damagedIndexes(12)[0]];
+    const guarded = reedSolomonDecodeWithErasures(damaged, si, [], protectedWords);
+    expect(guarded).toBeNull();
+    const open = reedSolomonDecodeWithErasures(damaged, si, []);
+    expect(open).not.toBeNull();
+    expect(open?.codewords).toEqual(stream);
+  });
 });

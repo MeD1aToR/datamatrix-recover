@@ -193,7 +193,13 @@ export function recoverByContext(
       }
 
       for (const erased of attempts) {
-        const fixed = reedSolomonDecodeWithErasures(patched, si, erased, protectedWords);
+        // Подставленное слово может оказаться неверным — опечатка в
+        // серийном номере, другой формат. Защита мешает Reed-Solomon его
+        // исправить, поэтому сначала пробуем с защитой, а если не сошлось —
+        // без неё: содержимое всё равно проверяется по введённым данным.
+        const fixed =
+          reedSolomonDecodeWithErasures(patched, si, erased, protectedWords) ??
+          reedSolomonDecodeWithErasures(patched, si, erased);
         if (!fixed) continue;
         const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
         if (!decoded) continue;
