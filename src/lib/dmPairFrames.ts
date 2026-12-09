@@ -12,6 +12,7 @@
  */
 
 import { bySize, codewordsFromBitMatrix } from './dm';
+import { detectCandidatesBySize } from './dmDetect';
 import {
   calibratePhase,
   readingsForValues,
@@ -22,6 +23,8 @@ import {
   type SymbolCorners,
 } from './dmRecover';
 import { recoverFromPair, type PairReading, type PairResult } from './dmPair';
+import { luma } from './pixels';
+import { reedSolomonDecode } from './rs';
 
 /** Кадр для восстановления по паре. */
 export interface PairFrameInput {
@@ -84,6 +87,74 @@ export function scaleCorners(
 }
 
 /**
+ * Углы по крупному тёмному блоку кадра.
+ *
+ * Чистый символ (реставрация, скриншот, картинка из интернета) — это тёмный
+ * квадрат на светлом фоне, и его границы находятся прямо. Детектор на таких
+ * картинках часто промахивается: он ищет сетки мелких модулей, а модуль
+ * чистого символа крупный.
+ */
+function darkBoxCorners(frame: Frame): SymbolCorners | null {
+  let sum = 0;
+  const count = frame.width * frame.height;
+  for (let i = 0; i < count; i += 1) sum += luma(frame.data, i * 4);
+  const threshold = (sum / count) * 0.8;
+  let minX = frame.width;
+  let minY = frame.height;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < frame.height; y += 1) {
+    for (let x = 0; x < frame.width; x += 1) {
+      if (luma(frame.data, (y * frame.width + x) * 4) >= threshold) continue;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (maxX < minX || maxY < minY) return null;
+  return {
+    topLeft: { x: minX, y: minY },
+    topRight: { x: maxX + 1, y: minY },
+    bottomRight: { x: maxX + 1, y: maxY + 1 },
+    bottomLeft: { x: minX, y: maxY + 1 },
+  };
+}
+
+/** Читается ли символ по этим углам: Reed-Solomon должен сойтись. */
+function readsCleanly(frame: Frame, corners: SymbolCorners, size: number): boolean {
+  const si = bySize(size);
+  try {
+    const words = readFrameWords(frame, corners, size);
+    return reedSolomonDecode(words, si) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Ищет символ на кадре, когда положение перенести нельзя.
+ *
+ * Второй кадр часто снят иначе (другой ракурс, обрезка, другой размер), и
+ * требовать от человека ручную разметку — лишняя работа. Пути проверяются
+ * по одному правилу: нашлись углы, по которым код реально читается.
+ */
+export function detectCorners(frame: Frame, size: number): SymbolCorners | null {
+  // Чистый символ: границы тёмного блока.
+  const box = darkBoxCorners(frame);
+  if (box && readsCleanly(frame, box, size)) return box;
+
+  // Свой детектор: кандидаты проверяются тем же правилом.
+  for (const [candidateSize, candidates] of detectCandidatesBySize(frame, [size], { budgetMs: 2000 })) {
+    if (candidateSize !== size) continue;
+    for (const candidate of candidates.slice(0, 12)) {
+      if (readsCleanly(frame, candidate.corners, size)) return candidate.corners;
+    }
+  }
+  return null;
+}
+
+/**
  * Читает кадр в кодовые слова символа.
  *
  * Сетка ставится по углам, сдвиг подбирается по известной части кода, а
@@ -128,13 +199,18 @@ export function recoverFromPairFrames(
   const first = inputs[0];
   const readings: PairReading[] = [];
   for (const item of inputs) {
-    const itemCorners = item.corners ?? scaleCorners(corners, first.frame, item.frame);
+    // Положение символа: свои углы, перенос по масштабу или поиск детектором.
+    const itemCorners =
+      item.corners ??
+      scaleCorners(corners, first.frame, item.frame) ??
+      detectCorners(item.frame, size);
     if (!itemCorners) {
       return {
         code: null,
         problems: [
           `Кадр «${item.label}» снят в другом ракурсе — положение символа на нём ` +
-            'не переносится автоматически. Укажите углы символа вручную.',
+            'не переносится автоматически, и детектор не нашёл символ. ' +
+            'Укажите углы символа вручную.',
         ],
       };
     }

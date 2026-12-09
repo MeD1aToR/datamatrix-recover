@@ -11,24 +11,28 @@
  * слов они расходятся там, где кадр повреждён; дальше перебираются варианты
  * этих расхождений, и решение принимает Reed-Solomon: он и есть проверка.
  *
- * Что делается:
- * 1. оба кадра читаются в кодовые слова (128 слов: 86 данных и 42 ECC);
- * 2. известная часть кода (GTIN и серийный номер) подставляется точно;
- * 3. хвост берётся из того кадра, где он читается увереннее (больше слов
- *    похоже на Base64);
- * 4. заполнение символа вычисляется точно — оно детерминировано;
- * 5. перебираются расхождения контрольных слов двух кадров, и каждый вариант
- *    проверяется Reed-Solomon и разбором содержимого.
+ * Порядок работы:
+ * 1. Каждый кадр пробуется прочитать сам по себе. Если кадр читается целиком,
+ *    перебор не нужен — это и есть ответ (частый случай: реставрация читается,
+ *    а снимок повреждён).
+ * 2. Иначе сравниваются кадры: какой читается увереннее, из него берутся
+ *    данные. Сравнение идёт на одном и том же диапазоне слов, иначе повреждённый
+ *    снимок выигрывает за счёт более длинного «хвоста».
+ * 3. Пробуются четыре базовые комбинации: данные из одного кадра, контрольные
+ *    слова — из другого (или из того же). Часто достаточно одной из них.
+ * 4. Если контрольные слова кадров расходятся — перебираются варианты
+ *    расхождений, каждый проверяется Reed-Solomon и разбором содержимого.
  *
  * Проверка решения строгая: содержимое должно разобраться, в нём должны
  * быть GTIN и серийный номер (если введены) и криптографическая подпись.
  */
 
-import { bySize, padCodewords } from './dm';
+import { bySize, padCodewords, type SymbolInfo } from './dm';
 import { contentProblems } from './dmContent';
 import { decodeHighLevel } from './dmDecode';
 import { knownPrefixVariants, type RecoveredCode, type RecoveryHints } from './dmRecover';
 import { base64Codewords } from './dmLayout';
+import { hasSignature } from './gs1Check';
 import { reedSolomonDecode } from './rs';
 
 /** Кадр, прочитанный в кодовые слова. */
@@ -66,13 +70,16 @@ export interface PairResult {
 }
 
 /**
- * Где в коде начинается заполнение символа.
+ * Где в коде начинается заполнение, и насколько длинным оно оказалось.
  *
  * Заполнение детерминировано: первое слово — PAD (129), дальше randomize253.
  * Начало ищется по самой длинной совпадающей с заполнением отрезке: длина
  * сообщения отсюда известна, и значит известно, где кончается содержимое.
+ *
+ * Длина совпадения — признак надёжности кадра: заполнение либо читается, либо
+ * нет. На размытом снимке его обычно нет вовсе.
  */
-export function paddingStart(words: number[], capacity: number): number {
+export function paddingInfo(words: number[], capacity: number): { start: number; run: number } {
   let best = capacity;
   let bestRun = 0;
   for (let start = 0; start <= capacity; start += 1) {
@@ -84,7 +91,12 @@ export function paddingStart(words: number[], capacity: number): number {
       best = start;
     }
   }
-  return best;
+  return { start: best, run: bestRun };
+}
+
+/** Где в коде начинается заполнение. */
+export function paddingStart(words: number[], capacity: number): number {
+  return paddingInfo(words, capacity).start;
 }
 
 /** Сколько слов хвоста выглядят как Base64: по этому судим об уверенности кадра. */
@@ -96,23 +108,95 @@ function tailConfidence(words: number[], from: number, to: number): number {
 }
 
 /**
- * Диапазон хвоста: слова между концом известной части и началом заполнения.
+ * Данные кадра: известная часть и заполнение подставляются как достоверные.
  *
- * Заполнение не годится для оценки уверенности: в нём Base64-подобных слов
- * нет по определению, и оба кадра дадут по нулю — а выбрать надо лучший.
+ * Заполнение подставляется только если оно действительно читается (run > 0):
+ * иначе можно затереть настоящие слова сообщения мусором.
  */
-function tailRange(
+function buildData(
   words: number[],
+  head: number[],
   capacity: number,
-  headLen: number,
-): { from: number; to: number; valid: number } {
-  const to = paddingStart(words, capacity);
+): { data: number[]; message: number } {
+  const info = paddingInfo(words, capacity);
+  const data = [...words.slice(0, capacity)];
+  for (let w = 0; w < head.length && w < capacity; w += 1) data[w] = head[w];
+  if (info.run > 0) {
+    const filler = padCodewords(new Array(info.start).fill(0), capacity);
+    for (let w = info.start; w < capacity; w += 1) data[w] = filler[w];
+  }
+  return { data, message: info.start };
+}
+
+/**
+ * Читает код из кодовых слов: Reed-Solomon, разбор содержимого, проверка.
+ *
+ * null — код не читается: либо Reed-Solomon не сошёлся, либо содержимое не
+ * разбирается, либо в нём нет подписи (без (92)/(93) код маркировки бесполезен).
+ */
+function decodeWords(
+  words: number[],
+  si: SymbolInfo,
+  capacity: number,
+  hints?: RecoveryHints,
+): { text: string; gs1: boolean; errors: number } | null {
+  const fixed = reedSolomonDecode([...words], si);
+  if (!fixed) return null;
+  const decoded = decodeHighLevel(fixed.codewords.slice(0, capacity));
+  if (!decoded) return null;
+  if (contentProblems(decoded.text, hints).length) return null;
+  if (!hasSignature(decoded.text)) return null;
+  return { text: decoded.text, gs1: decoded.gs1, errors: fixed.errors };
+}
+
+/** Доверие к кадру: заполнение читается и хвост выглядит как Base64. */
+interface Trust {
+  /** Начало заполнения и длина совпадения с заполнением. */
+  start: number;
+  run: number;
+  /** Доля base64-подобных слов в хвосте, 0..1. */
+  share: number;
+}
+
+/**
+ * Какому кадру верить.
+ *
+ * Сравнивать кадры надо на одном и том же диапазоне: у повреждённого снимка
+ * заполнение обычно не читается, и его «хвост» оказывается длиннее, чем у
+ * реставрации. Сравнение абсолютных чисел на разных длинах выбирало
+ * испорченный кадр — и Reed-Solomon потом не мог починить данные.
+ *
+ * Первый признак — читается ли заполнение: оно детерминировано, и если оно
+ * читается, кадру можно верить. Второй — доля base64-подобных слов в хвосте.
+ */
+function trustOf(words: number[], from: number, to: number): Trust {
+  const info = paddingInfo(words, to);
+  const share = to > from ? tailConfidence(words, from, to) / (to - from) : 0;
+  return { start: info.start, run: info.run, share };
+}
+
+/** Итог восстановления по паре кадров. */
+export interface PairChoice {
+  primary: PairReading;
+  other: PairReading;
+  /** Доверие к кадрам — для отчёта. */
+  trust: { first: Trust; second: Trust };
+}
+
+function choosePrimary(first: PairReading, second: PairReading, headLen: number, capacity: number): PairChoice {
+  const infoA = paddingInfo(first.words, capacity);
+  const infoB = paddingInfo(second.words, capacity);
+  const to = Math.min(infoA.start, infoB.start);
   const from = Math.min(headLen, to);
-  const valid = tailConfidence(words, from, to);
-  if (valid > 0) return { from, to, valid };
-  // Подсказок нет или хвост пуст: оцениваем уверенность по всей зоне данных.
-  const whole = tailConfidence(words, 0, to);
-  return { from: 0, to, valid: whole };
+  const trustFirst = trustOf(first.words, from, to);
+  const trustSecond = trustOf(second.words, from, to);
+  const scoreFirst = (trustFirst.run > 0 ? 1 : 0) + trustFirst.share;
+  const scoreSecond = (trustSecond.run > 0 ? 1 : 0) + trustSecond.share;
+  return {
+    primary: scoreSecond > scoreFirst ? second : first,
+    other: scoreSecond > scoreFirst ? first : second,
+    trust: { first: trustFirst, second: trustSecond },
+  };
 }
 
 /**
@@ -141,39 +225,90 @@ export function recoverFromPair(
     ? [...knownPrefixVariants(hints)].sort((a, b) => b.length - a.length)[0]
     : [];
 
-  // Источник данных — тот, где хвост читается увереннее.
-  const rangeA = tailRange(first.words, capacity, head.length);
-  const rangeB = tailRange(second.words, capacity, head.length);
-  const primary = rangeB.valid >= rangeA.valid ? second : first;
-  const other = primary === first ? second : first;
+  /** Ответ из разобранного кода. */
+  const answer = (
+    found: { text: string; gs1: boolean; errors: number },
+    source: PairReading,
+    words: number[],
+  ): PairResult => {
+    let same = 0;
+    for (let w = 0; w < capacity; w += 1) if (words[w] === source.words[w]) same += 1;
+    return {
+      code: {
+        text: found.text,
+        gs1: found.gs1,
+        errors: found.errors,
+        size: source.size,
+        mode: 'pair',
+        confirmed: {
+          gtin: hints?.gtin ? found.text.includes(hints.gtin.replace(/\D/g, '')) : false,
+          sn: hints?.sn ? found.text.includes(hints.sn.trim()) : false,
+        },
+      },
+      problems: [],
+      agreement: { words: same, total: capacity },
+    };
+  };
 
-  // Заполнение вычисляется точно: оно детерминировано и не зависит от данных.
-  const message = paddingStart(primary.words, capacity);
-  const filler = padCodewords(new Array(message).fill(0), capacity);
+  // 1. Кадр, который читается сам по себе, — ответ: перебор не нужен.
+  //    Частый случай: реставрация читается целиком, а снимок повреждён.
+  for (const reading of readings) {
+    const plain = decodeWords(reading.words, si, capacity, hints);
+    if (plain) return answer(plain, reading, reading.words);
+    const withHead = buildData(reading.words, head, capacity);
+    const patched = decodeWords(
+      [...withHead.data, ...reading.words.slice(capacity)],
+      si,
+      capacity,
+      hints,
+    );
+    if (patched) return answer(patched, reading, reading.words);
+  }
 
-  const data = [...primary.words.slice(0, capacity)];
-  for (let w = 0; w < head.length; w += 1) data[w] = head[w];
-  for (let w = message; w < capacity; w += 1) data[w] = filler[w];
+  // 2. Источник данных — тот кадр, которому больше верим.
+  const choice = choosePrimary(first, second, head.length, capacity);
+  const { primary, other } = choice;
+  const dataA = buildData(first.words, head, capacity);
+  const dataB = buildData(second.words, head, capacity);
+  const dataPrimary = primary === first ? dataA.data : dataB.data;
 
-  // Зона контрольных слов: где кадры расходятся — там кадр повреждён.
+  // 3. Базовые комбинации: данные из одного кадра, контрольные — из другого.
+  const combos: { data: number[]; ecc: number[]; label: string }[] = [
+    { data: dataA.data, ecc: first.words.slice(capacity), label: 'данные и контрольные — снимок' },
+    { data: dataA.data, ecc: second.words.slice(capacity), label: 'данные — снимок, контрольные — второй кадр' },
+    { data: dataB.data, ecc: first.words.slice(capacity), label: 'данные — второй кадр, контрольные — снимок' },
+    { data: dataB.data, ecc: second.words.slice(capacity), label: 'данные и контрольные — второй кадр' },
+  ];
+  for (const combo of combos) {
+    const found = decodeWords([...combo.data, ...combo.ecc], si, capacity, hints);
+    if (found) return answer(found, primary, primary.words);
+  }
+
+  // 4. Зона контрольных слов: где кадры расходятся — там кадр повреждён.
   const eccPrimary = primary.words.slice(capacity);
   const eccOther = other.words.slice(capacity);
   const spots: number[] = [];
   for (let i = 0; i < eccPrimary.length; i += 1) {
     if (eccPrimary[i] !== eccOther[i]) spots.push(i);
   }
+  let dataDiff = 0;
+  for (let w = 0; w < capacity; w += 1) {
+    if (first.words[w] !== second.words[w]) dataDiff += 1;
+  }
+
   if (spots.length > maxSpots) {
     return {
       code: null,
       problems: [
-        `Кадры расходятся в ${spots.length} контрольных словах — перебор получился бы слишком большой. ` +
+        `Кадры расходятся в ${dataDiff} словах данных и ${spots.length} контрольных словах — ` +
+          `перебор получился бы слишком большой (${2 ** spots.length} вариантов). ` +
           'Проверьте, что второй кадр снят с того же места и что углы символа указаны точно.',
       ],
     };
   }
 
   const total = 2 ** spots.length;
-  const words = [...data, ...eccPrimary];
+  const words = [...dataPrimary, ...eccPrimary];
   const startedAt = Date.now();
   let done = 0;
   onProgress?.(done, total);
@@ -193,39 +328,23 @@ export function recoverFromPair(
       if (done % 256 === 0) onProgress?.(done, total);
       continue;
     }
-    const fixedData = fixed.codewords.slice(0, capacity);
-    const decoded = decodeHighLevel(fixedData);
+    const decoded = decodeHighLevel(fixed.codewords.slice(0, capacity));
     if (!decoded) continue;
-    const found = contentProblems(decoded.text, hints);
-    if (found.length) continue;
-    // Согласие с кадром: сколько слов восстановленного кода совпало с тем,
-    // что прочитано из кадра-источника.
-    let same = 0;
-    for (let w = 0; w < capacity; w += 1) {
-      if (fixedData[w] === primary.words[w]) same += 1;
-    }
-    return {
-      code: {
-        text: decoded.text,
-        gs1: decoded.gs1,
-        errors: fixed.errors,
-        size: primary.size,
-        mode: 'pair',
-        confirmed: {
-          gtin: hints?.gtin ? decoded.text.includes(hints.gtin.replace(/\D/g, '')) : false,
-          sn: hints?.sn ? decoded.text.includes(hints.sn.trim()) : false,
-        },
-      },
-      problems: [],
-      agreement: { words: same, total: capacity },
-    };
+    if (contentProblems(decoded.text, hints).length) continue;
+    if (!hasSignature(decoded.text)) continue;
+    return answer(
+      { text: decoded.text, gs1: decoded.gs1, errors: fixed.errors },
+      primary,
+      primary.words,
+    );
   }
   onProgress?.(done, total);
   return {
     code: null,
     problems: [
       `Перебор ${total} вариантов контрольных слов не дал решения: ` +
-        'код на кадре повреждён сильнее, чем позволяет Reed-Solomon.',
+        `кадры расходятся в ${dataDiff} словах данных и ${spots.length} контрольных словах, ` +
+        'а Reed-Solomon столько не исправляет.',
     ],
   };
 }
