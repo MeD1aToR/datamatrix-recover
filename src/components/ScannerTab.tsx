@@ -200,6 +200,15 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     corners: SymbolCorners;
     size: number;
   } | null>(null);
+  /**
+   * Отмеченные при починке модули.
+   *
+   * Починка часто не сходится с первого раза, и размечать заново не нужно:
+   * отметки живут здесь, а не внутри разметчика, и переживают её перезапуск.
+   */
+  const [repairMarks, setRepairMarks] = useState<ModuleRef[]>([]);
+  /** Углы и размер, к которым относятся отметки: сменились — отметки сброшены. */
+  const repairKeyRef = useRef('');
 
   // Найденный глубоким поиском код показываем как обычное восстановление.
   useEffect(() => {
@@ -623,6 +632,12 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           // он всегда 36×36, и структурная оценка на размытом снимке врёт.
           size = SYMBOL_SIZES[0];
         }
+        // Отметки относятся к конкретным углам и размеру: сменились — сброс.
+        const key = `${manual.topLeft.x},${manual.topLeft.y},${manual.topRight.x},${manual.topRight.y},${manual.bottomRight.x},${manual.bottomRight.y},${manual.bottomLeft.x},${manual.bottomLeft.y},${size}`;
+        if (repairKeyRef.current !== key) {
+          repairKeyRef.current = key;
+          setRepairMarks([]);
+        }
         setRepairTarget({ corners: manual, size });
         return;
       }
@@ -644,7 +659,8 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   const runRepair = (marks: ModuleRef[]) => {
     const first = lastPhotoRef.current ?? cameraFrame;
     if (!first || !repairTarget) return;
-    setRepairTarget(null);
+    // Разметку не закрываем: если починка не сойдётся, отметки останутся на
+    // месте, и их можно будет поправить или повторить.
     setRecoveryNote('Починка идёт в отдельном потоке…');
     repair.start(first, repairTarget.corners, repairTarget.size, marks, hints());
   };
@@ -663,6 +679,8 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     setManualSecond(null);
     setPickerTarget(null);
     setRepairTarget(null);
+    setRepairMarks([]);
+    repairKeyRef.current = '';
     lastPhotoRef.current = null;
     needsHintsRef.current = false;
   };
@@ -749,6 +767,8 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           frame={lastPhotoRef.current ?? cameraFrame!}
           corners={repairTarget.corners}
           size={repairTarget.size}
+          marks={repairMarks}
+          onMarksChange={setRepairMarks}
           hints={hints()}
           onCancel={() => setRepairTarget(null)}
           onDone={runRepair}

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { bySize, wordModulesOf } from '../lib/dm';
 import { repairPlan, wordsForModules, type ModuleRef, type RepairPlan } from '../lib/dmRepair';
 import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
+import { structureCells } from '../lib/dmScore';
 import { pointAt, canvasPoint, symbolView } from '../lib/pixels';
 
 /**
@@ -17,6 +18,13 @@ import { pointAt, canvasPoint, symbolView } from '../lib/pixels';
  * углами символа, и он увеличен: на полной фотографии модуль занимает несколько
  * пикселей и повреждённое место не разглядеть.
  *
+ * По разметке нанесены сетка символа и его служебные модули — finder-шаблоны и
+ * контрольные гребёнки. Они в кодовых словах не участвуют, отмечать их
+ * бессмысленно; заодно видно, сошлась ли сетка с символом.
+ *
+ * Отметки живут снаружи компонента: починка может не сойтись с первого раза,
+ * и размечать заново не нужно — отметки остаются на месте.
+ *
  * Подозрительные места подсвечены: приложение уже отметило те слова, которые
  * кажутся испорченными. Остаётся найти те, что не по алфавиту и не по
  * неуверенности, — их снимок показывает, но машина не угадывает.
@@ -29,6 +37,10 @@ interface SymbolRepairPickerProps {
   corners: SymbolCorners;
   /** Размер символа в модулях. */
   size: number;
+  /** Отмеченные модули. */
+  marks: ModuleRef[];
+  /** Отметка изменилась. */
+  onMarksChange: (marks: ModuleRef[]) => void;
   /** Известные значения кода: GTIN, серийный номер. */
   hints?: RecoveryHints;
   /** Отмена починки. */
@@ -44,12 +56,13 @@ export default function SymbolRepairPicker({
   frame,
   corners,
   size,
+  marks,
+  onMarksChange,
   hints,
   onCancel,
   onDone,
 }: SymbolRepairPickerProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [marks, setMarks] = useState<ModuleRef[]>([]);
   const [plan, setPlan] = useState<RepairPlan | null>(null);
 
   // План починки считается один раз: это подсказка приложения, где искать.
@@ -96,7 +109,14 @@ export default function SymbolRepairPicker({
     return out;
   }, [plan, size]);
 
-  // Рисуем фрагмент с символом, сетку, подсветку подозрительных мест и отметки.
+  /** Служебные модули: finder-шаблоны и контрольные гребёнки. */
+  const service = useMemo(() => {
+    const out = new Set<number>();
+    for (const cell of structureCells(bySize(size))) out.add(cell.row * size + cell.col);
+    return out;
+  }, [size]);
+
+  // Рисуем фрагмент с символом, сетку, гребёнки, подсветку подозрительных мест и отметки.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -130,8 +150,33 @@ export default function SymbolRepairPicker({
       y: (y - view.y) * view.zoom,
     });
 
+    // Сетка символа: видно, сошлась ли она с картинкой.
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.3)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i <= size; i += 1) {
+      const top = toCanvas(...pointAt(corners, i / size, 0));
+      const bottom = toCanvas(...pointAt(corners, i / size, 1));
+      ctx.moveTo(top.x, top.y);
+      ctx.lineTo(bottom.x, bottom.y);
+      const left = toCanvas(...pointAt(corners, 0, i / size));
+      const right = toCanvas(...pointAt(corners, 1, i / size));
+      ctx.moveTo(left.x, left.y);
+      ctx.lineTo(right.x, right.y);
+    }
+    ctx.stroke();
+
     const cell = moduleSize * view.zoom;
     const half = cell / 2;
+
+    // Служебные модули: finder-шаблоны и контрольные гребёнки.
+    ctx.fillStyle = 'rgba(64, 156, 255, 0.38)';
+    for (const index of service) {
+      const center = centers[index];
+      if (!center) continue;
+      const p = toCanvas(center.x, center.y);
+      ctx.fillRect(p.x - half, p.y - half, cell, cell);
+    }
 
     ctx.fillStyle = 'rgba(255, 176, 32, 0.45)';
     for (const index of suggested) {
@@ -166,7 +211,7 @@ export default function SymbolRepairPicker({
     });
     ctx.closePath();
     ctx.stroke();
-  }, [frame, centers, marks, moduleSize, suggested, size, corners, view]);
+  }, [frame, centers, marks, moduleSize, suggested, service, size, corners, view]);
 
   /** Клик по модулю — отметка или снятие отметки. */
   const handleClick = useCallback(
@@ -193,12 +238,12 @@ export default function SymbolRepairPicker({
       if (best < 0) return;
       const row = Math.floor(best / size);
       const col = best % size;
-      setMarks((prev) => {
-        const exists = prev.some(([r, c]) => r === row && c === col);
-        return exists ? prev.filter(([r, c]) => !(r === row && c === col)) : [...prev, [row, col]];
-      });
+      const exists = marks.some(([r, c]) => r === row && c === col);
+      onMarksChange(
+        exists ? marks.filter(([r, c]) => !(r === row && c === col)) : [...marks, [row, col]],
+      );
     },
-    [centers, moduleSize, size, view],
+    [centers, marks, moduleSize, size, view, onMarksChange],
   );
 
   const markedWords = wordsForModules(size, marks);
@@ -209,7 +254,9 @@ export default function SymbolRepairPicker({
         Отметьте модули, которые на снимке читаются неверно: оранжевым показаны
         места, которые приложение уже считает испорченными. Каждая отметка
         стирает слово целиком — отмеченного модуля достаточно. На картинке только
-        фрагмент с выделенными углами, увеличенный.
+        фрагмент с выделенными углами, увеличенный. Синие модули — служебные
+        (finder-шаблоны и контрольные гребёнки): в кодовых словах их нет,
+        отмечать их бессмысленно.
       </div>
       <canvas
         ref={canvasRef}
@@ -236,7 +283,7 @@ export default function SymbolRepairPicker({
         >
           Починить
         </button>
-        <button className="btn" onClick={() => setMarks([])} disabled={!marks.length}>
+        <button className="btn" onClick={() => onMarksChange([])} disabled={!marks.length}>
           Сбросить
         </button>
         <button className="btn" onClick={onCancel}>
