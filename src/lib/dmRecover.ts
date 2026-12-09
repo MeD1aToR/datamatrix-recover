@@ -648,6 +648,46 @@ export function readingsForValues(
 }
 
 /**
+ * Размеры символа, при которых код читается.
+ *
+ * Структурная проверка (finder и timing-паттерны) на размытом или перерисованном
+ * снимке врёт: чем мельче сетка, тем больше «совпадений», и лучше всего
+ * выглядит неверный размер. Надёжный признак один — по правильному размеру
+ * код читается: Reed-Solomon сходится, содержимое разбирается, замечаний нет.
+ *
+ * Размер — свойство кода, а не картинки: у разных кадров одного символа он
+ * одинаков. Поэтому размер, подтверждённый читаемым кадром, годится и для
+ * размытого.
+ */
+export function readableSizes(
+  frame: Frame,
+  corners: SymbolCorners,
+  sizes: number[],
+  hints?: RecoveryHints,
+): number[] {
+  const out: number[] = [];
+  for (const size of sizes) {
+    let si: SymbolInfo;
+    try {
+      si = bySize(size);
+    } catch {
+      continue;
+    }
+    const values = sampleGrid(frame, corners, size, 0, 0, windowRadius(corners, size));
+    const best = readingsForValues(values, size, hints)[0];
+    if (!best) continue;
+    const words = codewordsFromBitMatrix(best.matrix, si);
+    const fixed = reedSolomonDecode(words, si);
+    if (!fixed) continue;
+    const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
+    if (!decoded) continue;
+    if (contentProblems(decoded.text, hints).length) continue;
+    out.push(size);
+  }
+  return out;
+}
+
+/**
  * Матрица символа по снятым значениям: подбирается ширина окна локальных
  * уровней.
  *

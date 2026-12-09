@@ -1,7 +1,7 @@
 {
   "name": "datamatrix-recover",
   "private": true,
-  "version": "0.1.48",
+  "version": "0.1.50",
   "type": "module",
   "description": "SPA: сканирование, разбор и генерация Data Matrix кодов маркировки «Честный знак»",
   "scripts": {

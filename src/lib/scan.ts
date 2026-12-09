@@ -20,6 +20,7 @@ import { detectCandidatesBySize } from './dmDetect';
 import {
   prefixMismatch,
   prefixProbes,
+  readableSizes,
   sampleGrid,
   windowRadius,
   type Frame,
@@ -330,6 +331,9 @@ export function sizeHypotheses(
   source = 'указанные углы',
 ): SymbolHypothesis[] {
   const expected = hints?.gtin ? gtinWords(hints.gtin) : [];
+  // Размеры, при которых код читается, — надёжнее любой структурной оценки:
+  // на размытом снимке структура врёт и лучше всего «совпадает» неверный размер.
+  const readable = new Set(readableSizes(frame, corners, sizes, hints));
   const out: SymbolHypothesis[] = [];
   for (const size of sizes) {
     const si = bySize(size);
@@ -344,6 +348,7 @@ export function sizeHypotheses(
       }
       score = -mismatch + correlation * 0.01;
     }
+    if (readable.has(size)) score += 100;
     out.push({ size, corners, source, score, correlation });
   }
   out.sort((a, b) => b.score - a.score);

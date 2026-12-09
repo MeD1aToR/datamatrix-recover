@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
+import { readableSizes } from '../lib/dmRecover';
 import { recoverSymbolReport } from '../lib/dmPipeline';
 import { enhanceVariants, estimateSharpness } from '../lib/preprocess';
 import {
@@ -17,12 +18,20 @@ import { useCameraScanner, type CameraScanner } from '../hooks/useCameraScanner'
 import { useDeepSearch } from '../hooks/useDeepSearch';
 import { usePairSearch } from '../hooks/usePairSearch';
 import { useRepair } from '../hooks/useRepair';
-import { scaleCorners } from '../lib/dmPairFrames';
+import { detectCorners, scaleCorners } from '../lib/dmPairFrames';
 import type { ModuleRef } from '../lib/dmRepair';
 import PairRecovery from './PairRecovery';
 import SymbolCornersPicker from './SymbolCornersPicker';
 import SymbolRepairPicker from './SymbolRepairPicker';
 import type { ReadResult } from 'zxing-wasm/reader';
+
+/**
+ * Типовые размеры символа Data Matrix: квадратные, от 10 до 48 модулей.
+ *
+ * Размер подтверждается читаемостью кода, а не структурной оценкой: на
+ * размытом снимке структура врёт и лучше всего «совпадает» неверный размер.
+ */
+const SYMBOL_SIZES = [36, 32, 26, 22, 16, 40, 44, 48];
 
 export interface ScannedCode {
   text: string;
@@ -490,8 +499,37 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       // показал символ точно, а детектор на размытом снимке часто промахивается.
       const corners = firstCorners();
       const hypotheses = corners
-        ? sizeHypotheses(frame, corners, [36, 32, 26, 22, 16], hints()).slice(0, 2)
+        ? sizeHypotheses(frame, corners, SYMBOL_SIZES, hints())
         : await collectSymbolHypotheses(first, hints());
+      if (corners) {
+        // Размер, при котором код читается, — главный признак: по остальным
+        // кадры расходятся в десятках слов и Reed-Solomon не справляется.
+        // Второй кадр — тот же символ, поэтому его читаемый размер подходит и
+        // для первого кадра.
+        const readable = new Set(readableSizes(frame, corners, SYMBOL_SIZES, hints()));
+        const secondCorners =
+          manualSecond ??
+          scaleCorners(corners, first, pairFrame) ??
+          detectCorners(pairFrame, SYMBOL_SIZES[0]);
+        if (secondCorners) {
+          for (const size of readableSizes(pairFrame, secondCorners, SYMBOL_SIZES, hints())) {
+            readable.add(size);
+          }
+        }
+        hypotheses.sort((a, b) => {
+          const ra = readable.has(a.size) ? 1 : 0;
+          const rb = readable.has(b.size) ? 1 : 0;
+          if (ra !== rb) return rb - ra;
+          return b.score - a.score;
+        });
+        // 36×36 — основной размер маркировки: если размер не подтвердился
+        // читаемостью, его всё равно стоит попробовать раньше прочих.
+        const index36 = hypotheses.findIndex((h) => h.size === SYMBOL_SIZES[0]);
+        if (index36 > 0) {
+          const [main] = hypotheses.splice(index36, 1);
+          hypotheses.splice(1, 0, main);
+        }
+      }
       if (!hypotheses.length) {
         setRecoveryNote(
           'На первом кадре не нашлось символа — укажите его углы вручную.',
@@ -565,10 +603,27 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     try {
       const manual = firstCorners();
       if (manual) {
-        // Размер символа подбираем по структуре: она одинакова для всех размеров.
         const frame = { data: first.data, width: first.width, height: first.height };
-        const hypotheses = sizeHypotheses(frame, manual, [36, 32, 26, 22, 16], hints());
-        setRepairTarget({ corners: manual, size: hypotheses[0]?.size ?? 36 });
+        // Размер символа подтверждаем читаемостью: на размытом снимке
+        // структурная оценка выбирает неверный размер, и сетка ложится мимо
+        // символа — отметки уходят в finder-зону, а слова не находятся.
+        let size = readableSizes(frame, manual, SYMBOL_SIZES, hints())[0] ?? null;
+        if (size === null && pairFrame) {
+          // Символ один и тот же: размер подтверждает читаемый второй кадр.
+          const secondCorners =
+            manualSecond ??
+            scaleCorners(manual, first, pairFrame) ??
+            detectCorners(pairFrame, SYMBOL_SIZES[0]);
+          if (secondCorners) {
+            size = readableSizes(pairFrame, secondCorners, SYMBOL_SIZES, hints())[0] ?? null;
+          }
+        }
+        if (size === null) {
+          // Размер не подтвердился читаемостью: у маркировки «Честного знака»
+          // он всегда 36×36, и структурная оценка на размытом снимке врёт.
+          size = SYMBOL_SIZES[0];
+        }
+        setRepairTarget({ corners: manual, size });
         return;
       }
       const hypotheses = await collectSymbolHypotheses(first, hints());
