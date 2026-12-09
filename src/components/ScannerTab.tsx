@@ -415,6 +415,16 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     }
   };
 
+  /** Углы символа на первом кадре: свои или перенесённые со второго. */
+  const firstCorners = useCallback((): SymbolCorners | null => {
+    if (manualFirst) return manualFirst;
+    const first = lastPhotoRef.current ?? cameraFrame;
+    if (manualSecond && pairFrame && first) {
+      return scaleCorners(manualSecond, pairFrame, first);
+    }
+    return null;
+  }, [manualFirst, manualSecond, pairFrame, cameraFrame]);
+
   /** Восстановление по двум кадрам: перебор контрольных слов, решение — Reed-Solomon. */
   const runPairSearch = async () => {
     const first = lastPhotoRef.current ?? cameraFrame;
@@ -460,16 +470,6 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       setBusy(false);
     }
   };
-
-  /** Углы символа на первом кадре: свои или перенесённые со второго. */
-  const firstCorners = useCallback((): SymbolCorners | null => {
-    if (manualFirst) return manualFirst;
-    const first = lastPhotoRef.current ?? cameraFrame;
-    if (manualSecond && pairFrame && first) {
-      return scaleCorners(manualSecond, pairFrame, first);
-    }
-    return null;
-  }, [manualFirst, manualSecond, pairFrame, cameraFrame]);
 
   /** Восстановление по указанным вручную углам: один кадр, без перебора пары. */
   const runManualCorners = () => {
