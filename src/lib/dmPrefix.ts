@@ -1,14 +1,19 @@
 /**
- * Известная часть кода как набор битов модулей.
+ * Известная часть кода и структура символа как признаки настоящей сетки.
  *
  * Это главный сигнал при поиске символа: у настоящей сетки известное начало
  * кода читается верно, у случайной — нет. Поэтому гипотезы сетки отбираются
  * по совпадению известной части, а не только по структуре символа: на
  * повреждённом снимке структура читается плохо, а начало кода обычно видно.
+ *
+ * И наоборот: если содержимое размыто (а сплошные края finder-шаблона ещё
+ * видны), то работает структура. Поэтому оба признака складываются, а поворот
+ * квада перебирается: детектор не всегда знает, как повёрнут символ.
  */
 
 import { bySize, wordModulesOf } from './dm';
 import { knownPrefixVariants, type RecoveryHints } from './dmRecover';
+import { structureCells } from './dmScore';
 import { pointAt, sampleAt, type Frame, type SymbolCorners } from './pixels';
 
 /** Один известный бит: где стоит модуль и каким он должен быть. */
@@ -78,9 +83,19 @@ function correlation(values: Float64Array, bits: ArrayLike<number>): number {
   return cov / Math.sqrt(varV * varB);
 }
 
+/** Размер модуля символа в пикселях — по длине верхнего края. */
+function edgeModule(corners: SymbolCorners, size: number): number {
+  return (
+    Math.hypot(
+      corners.topRight.x - corners.topLeft.x,
+      corners.topRight.y - corners.topLeft.y,
+    ) / size
+  );
+}
+
 /**
  * Совпадение с известной частью кода: корреляция отсчётов с ожидаемыми
- * битами, 0..1.
+ * битами, -1..1.
  *
  * У настоящей сетки связь близка к единице, у случайной — около нуля.
  */
@@ -91,10 +106,7 @@ export function prefixAgreement(
   bits: PrefixBit[][],
 ): number {
   if (!bits.length) return 0;
-  const win = Math.max(1, Math.round((Math.hypot(
-    corners.topRight.x - corners.topLeft.x,
-    corners.topRight.y - corners.topLeft.y,
-  ) / size) * 0.22));
+  const win = Math.max(1, Math.round(edgeModule(corners, size) * 0.22));
   let best = 0;
   for (const group of bits) {
     const values = new Float64Array(group.length);
@@ -113,11 +125,60 @@ export function prefixAgreement(
 }
 
 /**
+ * Корреляция снятой сетки с известной частью кода.
+ *
+ * В отличие от prefixAgreement берёт уже снятую сетку (значения модулей), а не
+ * точку в кадре: так можно проверить сетку, сдвинутую на долю модуля.
+ */
+export function prefixGridAgreement(
+  values: Float64Array,
+  size: number,
+  bits: PrefixBit[][],
+): number {
+  if (!bits.length) return 0;
+  let best = 0;
+  for (const group of bits) {
+    const sampled = new Float64Array(group.length);
+    const expected = new Float64Array(group.length);
+    for (let i = 0; i < group.length; i += 1) {
+      const bit = group[i];
+      sampled[i] = values[bit.row * size + bit.col];
+      expected[i] = 1 - bit.bit;
+    }
+    best = Math.max(best, correlation(sampled, expected));
+  }
+  return best;
+}
+
+/**
+ * Совпадение сетки со структурой символа: finder- и timing-паттерны.
+ *
+ * На снимке, где содержимое размыто, структура — единственный надёжный признак
+ * настоящего символа: сплошные края finder-шаблона читаются, даже когда данные
+ * не читаются. Метрика та же — корреляция отсчётов с ожидаемым рисунком.
+ */
+export function structureAgreement(frame: Frame, corners: SymbolCorners, size: number): number {
+  const cells = structureCells(bySize(size));
+  if (!cells.length) return 0;
+  const win = Math.max(1, Math.round(edgeModule(corners, size) * 0.22));
+  const values = new Float64Array(cells.length);
+  const expected = new Float64Array(cells.length);
+  for (let i = 0; i < cells.length; i += 1) {
+    const cell = cells[i];
+    const [x, y] = pointAt(corners, (cell.col + 0.5) / size, (cell.row + 0.5) / size);
+    values[i] = sampleAt(frame, x, y, win);
+    // Яркость: чем темнее, тем меньше значение.
+    expected[i] = cell.dark ? 0 : 1;
+  }
+  return correlation(values, expected);
+}
+
+/**
  * Поворот квада на четверть: углы меняются местами по кругу.
  *
  * Детектор не всегда знает, как повёрнут символ: квад, собранный из
  * finder-шаблона, начало может оказаться в любой из четырёх сторон. Поэтому
- * совпадение с известной частью кода ищется по всем четырём поворотам.
+ * совпадение ищется по всем четырём поворотам.
  */
 export function rotateCorners(corners: SymbolCorners, turns: number): SymbolCorners {
   let out = corners;
@@ -132,22 +193,32 @@ export function rotateCorners(corners: SymbolCorners, turns: number): SymbolCorn
   return out;
 }
 
-/**
- * Совпадение с известной частью кода по лучшему из четырёх поворотов квада.
- *
- * Дешевле, чем полная доводка: годится, чтобы отобрать гипотезы.
- */
-export function prefixAgreementBest(
+/** Суммарное совпадение для одного поворота: известная часть кода + структура. */
+function agreementAt(
   frame: Frame,
   corners: SymbolCorners,
   size: number,
   bits: PrefixBit[][],
 ): number {
-  if (!bits.length) return 0;
+  const prefix = bits.length ? Math.max(0, prefixAgreement(frame, corners, size, bits)) : 0;
+  return prefix + structureAgreement(frame, corners, size);
+}
+
+/**
+ * Суммарное совпадение сетки по лучшему из четырёх поворотов квада.
+ *
+ * Дешевле, чем полная доводка: годится, чтобы отобрать гипотезы.
+ */
+export function symbolAgreement(
+  frame: Frame,
+  corners: SymbolCorners,
+  size: number,
+  bits: PrefixBit[][],
+): number {
   let best = 0;
   for (let turns = 0; turns < 4; turns += 1) {
-    const agreement = prefixAgreement(frame, rotateCorners(corners, turns), size, bits);
-    if (agreement > best) best = agreement;
+    const value = agreementAt(frame, rotateCorners(corners, turns), size, bits);
+    if (value > best) best = value;
   }
   return best;
 }
@@ -188,53 +259,18 @@ function transformCorners(corners: SymbolCorners, fit: Similarity): SymbolCorner
 }
 
 /**
- * Доводка геометрии символа по известной части кода.
+ * Спуск по координатам: масштаб, поворот и сдвиг квада.
  *
- * Углы, найденные детектором, задают квад приблизительно: длина края
- * измеряется по сплошной полосе, а на размытом снимке полоса обрывается —
- * и модуль выходит крупнее или мельче настоящего. Известная часть кода даёт
- * точную опору: её модули должны лечь на свои места.
- *
- * Сначала выбирается поворот квада, при котором известная часть читается,
- * потом геометрия доводится спуском по координатам: масштаб, поворот и
- * сдвиг. Шаг уменьшается, пока настройка даёт выигрыш.
- *
- * Возвращается лучший квад и доля совпавших битов: она и служит оценкой — у
- * настоящей сетки она близка к единице, у случайной — около половины.
+ * Шаг уменьшается, пока настройка даёт выигрыш. Оценка — переданная функция:
+ * структура символа и известная часть кода требуют разных шагов.
  */
-export function fitCornersByPrefix(
-  frame: Frame,
+function descend(
   corners: SymbolCorners,
-  size: number,
-  hints: RecoveryHints,
-): { corners: SymbolCorners; agreement: number } {
-  const bits = prefixBits(size, hints);
-  if (!bits.length) return { corners, agreement: 0 };
-
-  // 1. Поворот квада: у настоящего символа известная часть читается только
-  //    в одной из четырёх ориентаций.
-  let turns = 0;
-  let bestAgreement = 0;
-  for (let t = 0; t < 4; t += 1) {
-    const agreement = prefixAgreement(frame, rotateCorners(corners, t), size, bits);
-    if (agreement > bestAgreement) {
-      bestAgreement = agreement;
-      turns = t;
-    }
-  }
-  let best = rotateCorners(corners, turns);
-
-  // 2. Доводка геометрии. Шаг сдвига — по модулю символа: на мелком символе
-  //    и на крупном пиксель значит разное.
-  const module = Math.hypot(
-    best.topRight.x - best.topLeft.x,
-    best.topRight.y - best.topLeft.y,
-  ) / size;
-  const steps: { scale: number; rotation: number; shift: number }[] = [
-    { scale: 0.06, rotation: 5, shift: Math.max(2, module * 0.6) },
-    { scale: 0.03, rotation: 2, shift: Math.max(1, module * 0.3) },
-    { scale: 0.012, rotation: 1, shift: Math.max(0.5, module * 0.12) },
-  ];
+  score: (corners: SymbolCorners) => number,
+  steps: { scale: number; rotation: number; shift: number }[],
+): { corners: SymbolCorners; score: number } {
+  let best = corners;
+  let bestScore = score(corners);
   for (const step of steps) {
     let moved = true;
     let guard = 0;
@@ -253,15 +289,85 @@ export function fitCornersByPrefix(
       ];
       for (const fit of trials) {
         const trial = transformCorners(best, fit);
-        const agreement = prefixAgreement(frame, trial, size, bits);
-        if (agreement > bestAgreement + 1e-9) {
-          bestAgreement = agreement;
+        const value = score(trial);
+        if (value > bestScore + 1e-9) {
+          bestScore = value;
           best = trial;
           moved = true;
         }
       }
     }
   }
+  return { corners: best, score: bestScore };
+}
 
-  return { corners: best, agreement: bestAgreement };
+/**
+ * Доводка геометрии символа по структуре и по известной части кода.
+ *
+ * Углы, найденные детектором, задают квад приблизительно: длина края
+ * измеряется по сплошной полосе, а на размытом снимке полоса обрывается —
+ * и модуль выходит крупнее или мельче настоящего.
+ *
+ * Доводка идёт в два шага, потому что признаки разной точности:
+ * 1. **по структуре** — сплошные края finder-шаблона читаются даже там, где
+ *    содержимое размыто, и по ним квад ставится на место целиком;
+ * 2. **по известной части кода** — она читается по отдельным модулям, и по
+ *    ним сетка доводится до модуля: полосы слишком широкие и держат сетку
+ *    лишь с точностью до половины модуля.
+ *
+ * Возвращается лучший квад и мера совпадения: у настоящей сетки она близка к
+ * двум (единица за известную часть, единица за структуру), у случайной — около
+ * нуля.
+ */
+export function fitCornersByKnown(
+  frame: Frame,
+  corners: SymbolCorners,
+  size: number,
+  hints: RecoveryHints,
+): { corners: SymbolCorners; agreement: number } {
+  const bits = prefixBits(size, hints);
+  const module = edgeModule(corners, size);
+
+  // 1. Поворот квада: у настоящего символа структура читается в одной из
+  //    четырёх ориентаций.
+  let turns = 0;
+  let bestStructure = -Infinity;
+  for (let t = 0; t < 4; t += 1) {
+    const value = structureAgreement(frame, rotateCorners(corners, t), size);
+    if (value > bestStructure) {
+      bestStructure = value;
+      turns = t;
+    }
+  }
+  const turned = rotateCorners(corners, turns);
+
+  // 2. Грубая геометрия — по структуре символа.
+  const rough = descend(
+    turned,
+    (candidate) => structureAgreement(frame, candidate, size),
+    [
+      { scale: 0.08, rotation: 6, shift: Math.max(3, module * 0.8) },
+      { scale: 0.04, rotation: 3, shift: Math.max(2, module * 0.4) },
+    ],
+  );
+
+  // 3. Точная подгонка — по известной части кода. Её имеет смысл искать,
+  //    только если часть кода хоть как-то читается: иначе доводка уведёт
+  //    сетку в шум.
+  let best = rough.corners;
+  const prefix = bits.length ? prefixAgreement(frame, best, size, bits) : 0;
+  if (bits.length && prefix > 0.25) {
+    const fine = descend(
+      best,
+      (candidate) => prefixAgreement(frame, candidate, size, bits),
+      [
+        { scale: 0.03, rotation: 2, shift: Math.max(1, module * 0.25) },
+        { scale: 0.012, rotation: 1, shift: Math.max(0.5, module * 0.1) },
+        { scale: 0.005, rotation: 0.5, shift: Math.max(0.25, module * 0.04) },
+      ],
+    );
+    best = fine.corners;
+  }
+
+  return { corners: best, agreement: symbolAgreement(frame, best, size, bits) };
 }

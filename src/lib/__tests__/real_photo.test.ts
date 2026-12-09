@@ -8,6 +8,7 @@ import { buildSymbol, bySize } from '../dm';
 import { encodeAscii, GS } from '../gs1';
 import { diagnoseGrid, readMatrix } from '../dmRecover';
 import { recoverFromDetector, recoverSymbolReport } from '../dmPipeline';
+import { fitCornersByKnown } from '../dmPrefix';
 import { type Frame } from '../pixels';
 
 /**
@@ -198,4 +199,43 @@ it('фото 4: без подписи код не восстанавливает
   expect(report.problems.length).toBeGreaterThan(0);
   // Причина честная: либо «подпись не восстановлена», либо содержимое нечитаемо.
   expect(report.problems.join(' ')).toMatch(/подпись|нечитаемо/);
+});
+
+/**
+ * Фото 2: символ повёрнут примерно на 45°, и finder-шаблон в таком виде
+ * обычный детектор не читает. Зато сплошные края шаблона на снимке видны
+ * чётко — значит, квад можно поставить на место по структуре символа.
+ *
+ * Содержимое при этом размыто наполовину: 28% битов известной части кода
+ * читается неверно, и слов, испорченных больше, чем выдерживает ECC, — подпись
+ * не восстановить никаким алгоритмом. Но символ найден, и приложение обязано
+ * сказать об этом прямо.
+ */
+const PHOTO_2 = `${SAMPLES}/user2_full.png`;
+const HINTS_2 = { gtin: '04660153658471', sn: '00006JL1GQDQ' };
+
+it('фото 2: повёрнутый символ доводится по finder-шаблону и известной части кода', () => {
+  if (!existsSync(PHOTO_2)) return;
+  const frame = loadFrame(PHOTO_2);
+  // Приблизительные углы символа: ромб, поворот около 45°.
+  const rough = {
+    topLeft: { x: 486, y: 699 },
+    topRight: { x: 635, y: 859 },
+    bottomRight: { x: 475, y: 1009 },
+    bottomLeft: { x: 326, y: 849 },
+  };
+  const fitted = fitCornersByKnown(frame, rough, 36, HINTS_2);
+  // Мера совпадения — известная часть кода плюс структура: обе должны быть
+  // высокими, иначе это не тот символ.
+  expect(fitted.agreement).toBeGreaterThan(1);
+  // Сторона символа — около 210 px, модуль примерно 6 px.
+  const side = Math.hypot(
+    fitted.corners.topRight.x - fitted.corners.topLeft.x,
+    fitted.corners.topRight.y - fitted.corners.topLeft.y,
+  );
+  console.log(
+    `фото 2: символ доверен — совпадение ${(fitted.agreement * 100).toFixed(0)}%, сторона ${side.toFixed(0)} px`,
+  );
+  expect(side).toBeGreaterThan(180);
+  expect(side).toBeLessThan(260);
 });

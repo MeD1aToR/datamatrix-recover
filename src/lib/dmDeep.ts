@@ -18,10 +18,10 @@
  * Между шагами сообщается, сколько сделано и сколько примерно осталось.
  */
 
-import { bySize, wordModulesOf, type SymbolInfo } from './dm';
+import { wordModulesOf, type SymbolInfo } from './dm';
 import { detectCandidatesBySize, SIZE_PRIORITY } from './dmDetect';
 import { normalizeGrid } from './dmLocal';
-import { fitCornersByPrefix, prefixAgreementBest, prefixBits } from './dmPrefix';
+import { fitCornersByKnown, prefixBits, prefixGridAgreement, symbolAgreement } from './dmPrefix';
 import {
   knownPrefixVariants,
   matrixFromValues,
@@ -190,15 +190,17 @@ export function calibrateGrid(
   hints?: RecoveryHints,
 ): DeepGrid {
   if (!hints?.gtin) return grid;
-  const si = bySize(grid.size);
   const win = windowRadius(grid.corners, grid.size);
+  const bits = prefixBits(grid.size, hints);
+  // Метрика — корреляция с известной частью кода: доля совпавших битов после
+  // порога к сдвигу на пол-модуля почти нечувствительна, и сетка встаёт
+  // неточно.
+  const score = (du: number, dv: number): number => {
+    const values = sampleGrid(frame, grid.corners, grid.size, du, dv, win);
+    return bits.length ? prefixGridAgreement(values, grid.size, bits) : 0;
+  };
   let best = grid;
-  let bestScore = prefixMatch(
-    sampleGrid(frame, grid.corners, grid.size, grid.du, grid.dv, win),
-    grid.size,
-    si,
-    hints,
-  );
+  let bestScore = score(grid.du, grid.dv);
   for (const step of [0.04, 0.02, 0.01]) {
     let moved = true;
     let guard = 0;
@@ -211,14 +213,9 @@ export function calibrateGrid(
         [0, step],
         [0, -step],
       ]) {
-        const score = prefixMatch(
-          sampleGrid(frame, grid.corners, grid.size, best.du + du, best.dv + dv, win),
-          grid.size,
-          si,
-          hints,
-        );
-        if (score > bestScore) {
-          bestScore = score;
+        const value = score(best.du + du, best.dv + dv);
+        if (value > bestScore) {
+          bestScore = value;
           best = { ...best, du: best.du + du, dv: best.dv + dv };
           moved = true;
         }
@@ -280,18 +277,17 @@ export function runDeepSearch(
     const ranked = candidates
       .map((candidate) => ({
         candidate,
-        agreement: bits.length
-          ? prefixAgreementBest(frame, candidate.corners, size, bits)
-          : candidate.score,
+        agreement: symbolAgreement(frame, candidate.corners, size, bits),
       }))
       .sort((a, b) => b.agreement - a.agreement || b.candidate.score - a.candidate.score);
 
     for (const item of ranked.slice(0, hypotheses)) {
       if (options.isCancelled?.()) break;
-      // Геометрия уточняется по известной части кода: длина края на размытом
-      // снимке меряется неточно, и модуль выходит крупнее или мельче настоящего.
-      const fitted = bits.length
-        ? fitCornersByPrefix(frame, item.candidate.corners, size, hints!)
+      // Геометрия уточняется по известной части кода и структуре символа:
+      // длина края на размытом снимке меряется неточно, и модуль выходит
+      // крупнее или мельче настоящего.
+      const fitted = hints
+        ? fitCornersByKnown(frame, item.candidate.corners, size, hints)
         : { corners: item.candidate.corners, agreement: item.candidate.score };
       best.push({
         size,
