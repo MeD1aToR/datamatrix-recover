@@ -286,6 +286,8 @@ export interface SymbolHypothesis {
   source: string;
   /** Оценка качества гипотезы: больше — лучше. */
   score: number;
+  /** Связь сетки со структурой символа: -1..1. */
+  correlation: number;
 }
 
 /** Настройки сбора гипотез о положении символа. */
@@ -310,6 +312,42 @@ function gtinWords(gtin: string): number[][] {
     [232, 131, ...body],
     [232, ...body],
   ];
+}
+
+/**
+ * Гипотезы о размере символа для указанных углов.
+ *
+ * Размер символа пользователю неизвестен, поэтому он подбирается: сетка
+ * каждого типового размера сверяется со структурой символа, а если введена
+ * известная часть кода — с ней (это важнее: на замазанном коде структура
+ * обманчива).
+ */
+export function sizeHypotheses(
+  frame: Frame,
+  corners: SymbolCorners,
+  sizes: number[],
+  hints?: RecoveryHints,
+  source = 'указанные углы',
+): SymbolHypothesis[] {
+  const expected = hints?.gtin ? gtinWords(hints.gtin) : [];
+  const out: SymbolHypothesis[] = [];
+  for (const size of sizes) {
+    const si = bySize(size);
+    const values = sampleGrid(frame, corners, size, 0, 0, windowRadius(corners, size));
+    const correlation = structureCorrelation((row, col) => values[row * size + col], si);
+    let score = correlation;
+    if (expected.length) {
+      const probes = prefixProbes(si, expected[0].length);
+      let mismatch = expected[0].length;
+      for (const words of expected) {
+        mismatch = Math.min(mismatch, prefixMismatch(frame, corners, si, probes, words));
+      }
+      score = -mismatch + correlation * 0.01;
+    }
+    out.push({ size, corners, source, score, correlation });
+  }
+  out.sort((a, b) => b.score - a.score);
+  return out;
 }
 
 /**
@@ -347,13 +385,8 @@ export async function collectSymbolHypotheses(
       const key = `${Math.round(corners.topLeft.x)}:${Math.round(corners.topLeft.y)}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      for (const size of sizes) {
-        const si = bySize(size);
-        const values = sampleGrid(frame, corners, size, 0, 0, windowRadius(corners, size));
-        const score = structureCorrelation((row, col) => values[row * size + col], si);
-        if (score > 0.25) {
-          out.push({ size, corners, source: 'zxing', score });
-        }
+      for (const hypothesis of sizeHypotheses(frame, corners, sizes, hints, 'zxing')) {
+        if (hypothesis.correlation > 0.25) out.push(hypothesis);
       }
     }
   }
@@ -361,7 +394,13 @@ export async function collectSymbolHypotheses(
   // Собственный детектор: находит сетку и на замазанном коде.
   for (const [size, candidates] of detectCandidatesBySize(frame, sizes, { budgetMs })) {
     for (const candidate of candidates.slice(0, 2)) {
-      out.push({ size, corners: candidate.corners, source: 'детектор', score: candidate.score });
+      out.push({
+        size,
+        corners: candidate.corners,
+        source: 'детектор',
+        score: candidate.score,
+        correlation: 0,
+      });
     }
   }
 

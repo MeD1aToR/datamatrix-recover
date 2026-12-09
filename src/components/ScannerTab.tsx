@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import type { RecoveryHints } from '../lib/dmRecover';
+import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
+import { recoverSymbolReport } from '../lib/dmPipeline';
 import { enhanceVariants, estimateSharpness } from '../lib/preprocess';
 import {
   collectSymbolHypotheses,
@@ -9,12 +10,15 @@ import {
   isGs1,
   readDataMatrix,
   recoverDataMatrix,
+  sizeHypotheses,
   type RecoveredResult,
 } from '../lib/scan';
 import { useCameraScanner, type CameraScanner } from '../hooks/useCameraScanner';
 import { useDeepSearch } from '../hooks/useDeepSearch';
 import { usePairSearch } from '../hooks/usePairSearch';
+import { scaleCorners } from '../lib/dmPairFrames';
 import PairRecovery from './PairRecovery';
+import SymbolCornersPicker from './SymbolCornersPicker';
 import type { ReadResult } from 'zxing-wasm/reader';
 
 export interface ScannedCode {
@@ -95,6 +99,11 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   /** Второй кадр — реставрация размытого снимка. */
   const [pairFrame, setPairFrame] = useState<ImageData | null>(null);
   const [pairName, setPairName] = useState('');
+  /** Углы символа, указанные пользователем: на первом кадре и на втором. */
+  const [manualFirst, setManualFirst] = useState<SymbolCorners | null>(null);
+  const [manualSecond, setManualSecond] = useState<SymbolCorners | null>(null);
+  /** На каком кадре идёт разметка сейчас. */
+  const [pickerTarget, setPickerTarget] = useState<'first' | 'second' | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const pairFileRef = useRef<HTMLInputElement>(null);
   const lastPhotoRef = useRef<ImageData | null>(null);
@@ -420,7 +429,17 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     setBusy(true);
     setRecoveryNote(null);
     try {
-      const hypotheses = await collectSymbolHypotheses(first, hints());
+      const frame = {
+        data: first.data,
+        width: first.width,
+        height: first.height,
+      };
+      // Указанные пользователем углы важнее найденных автоматически: человек
+      // показал символ точно, а детектор на размытом снимке часто промахивается.
+      const corners = firstCorners();
+      const hypotheses = corners
+        ? sizeHypotheses(frame, corners, [36, 32, 26, 22, 16], hints()).slice(0, 2)
+        : await collectSymbolHypotheses(first, hints());
       if (!hypotheses.length) {
         setRecoveryNote(
           'На первом кадре не нашлось символа — укажите его углы вручную.',
@@ -432,10 +451,61 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         data: imageData.data.slice().buffer,
         width: imageData.width,
         height: imageData.height,
+        corners: index === 0 ? corners ?? undefined : manualSecond ?? undefined,
       }));
       pair.start(frames, { hypotheses, hints: hints(), maxSpots: 16, timeLimitMs: 180_000 });
     } catch (e) {
       setRecoveryNote(`Не удалось запустить восстановление по двум кадрам: ${(e as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** Углы символа на первом кадре: свои или перенесённые со второго. */
+  const firstCorners = useCallback((): SymbolCorners | null => {
+    if (manualFirst) return manualFirst;
+    const first = lastPhotoRef.current ?? cameraFrame;
+    if (manualSecond && pairFrame && first) {
+      return scaleCorners(manualSecond, pairFrame, first);
+    }
+    return null;
+  }, [manualFirst, manualSecond, pairFrame, cameraFrame]);
+
+  /** Восстановление по указанным вручную углам: один кадр, без перебора пары. */
+  const runManualCorners = () => {
+    const first = lastPhotoRef.current ?? cameraFrame;
+    const corners = firstCorners();
+    if (!first || !corners) return;
+    setBusy(true);
+    try {
+      const report = recoverSymbolReport(
+        { data: first.data, width: first.width, height: first.height },
+        corners,
+        hints(),
+      );
+      if (report.code) {
+        onCode(
+          toRecoveredCode(
+            {
+              text: report.code.text,
+              gs1: report.code.gs1,
+              mode: report.code.mode,
+              errors: report.code.errors,
+              size: report.code.size,
+              confirmed: report.code.confirmed,
+            },
+            'file',
+          ),
+        );
+        setRecoveryNote(
+          `Код восстановлен по указанным углам: исправлено ${report.code.errors} слов.`,
+        );
+        return;
+      }
+      setRecoveryNote(
+        `По указанным углам код не прочитался: ${report.problems[0] ?? 'неизвестно'}. ` +
+          'Добавьте второй кадр — реставрацию.',
+      );
     } finally {
       setBusy(false);
     }
@@ -451,9 +521,75 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     setCameraFrame(null);
     setPairFrame(null);
     setPairName('');
+    setManualFirst(null);
+    setManualSecond(null);
+    setPickerTarget(null);
     lastPhotoRef.current = null;
     needsHintsRef.current = false;
   };
+
+  /** Блок указания углов символа вручную. */
+  const cornersBlock = (
+    <div className="notice info" style={{ marginTop: 12 }}>
+      <strong>Символ не нашёлся?</strong> Покажите, где он стоит: кликните по четырём его
+      углам, и приложение прочитает символ по указанному месту.
+      <div className="hint" style={{ marginTop: 6 }}>
+        Точнее всего указывать углы на том кадре, где символ видно резко — обычно это
+        реставрация. Углы с одного кадра переносятся на другой, если кадры отличаются
+        только размером.
+      </div>
+      <div className="button-row" style={{ marginTop: 10 }}>
+        <button
+          className="btn"
+          onClick={() => setPickerTarget((value) => (value === 'first' ? null : 'first'))}
+          disabled={busy || !(lastPhotoRef.current ?? cameraFrame)}
+        >
+          {pickerTarget === 'first' ? 'Закрыть разметку' : 'Углы на снимке'}
+        </button>
+        <button
+          className="btn"
+          onClick={() => setPickerTarget((value) => (value === 'second' ? null : 'second'))}
+          disabled={busy || !pairFrame}
+        >
+          {pickerTarget === 'second' ? 'Закрыть разметку' : 'Углы на реставрации'}
+        </button>
+        {manualFirst && (
+          <button className="btn primary" onClick={runManualCorners} disabled={busy}>
+            Восстановить по указанным углам
+          </button>
+        )}
+      </div>
+      {(manualFirst || manualSecond) && !pickerTarget && (
+        <div className="hint" style={{ marginTop: 6 }}>
+          Углы указаны: {manualFirst ? 'на снимке' : ''}
+          {manualFirst && manualSecond ? ' и ' : ''}
+          {manualSecond ? 'на реставрации' : ''}.
+        </div>
+      )}
+      {pickerTarget === 'first' && (lastPhotoRef.current ?? cameraFrame) && (
+        <SymbolCornersPicker
+          frame={lastPhotoRef.current ?? cameraFrame!}
+          onCancel={() => setPickerTarget(null)}
+          onDone={(corners) => {
+            setManualFirst(corners);
+            setPickerTarget(null);
+            setRecoveryNote('Углы на снимке указаны. Теперь можно прочитать код по ним.');
+          }}
+        />
+      )}
+      {pickerTarget === 'second' && pairFrame && (
+        <SymbolCornersPicker
+          frame={pairFrame}
+          onCancel={() => setPickerTarget(null)}
+          onDone={(corners) => {
+            setManualSecond(corners);
+            setPickerTarget(null);
+            setRecoveryNote('Углы на реставрации указаны. Теперь можно прочитать код по ним.');
+          }}
+        />
+      )}
+    </div>
+  );
 
   /** Блок восстановления по двум кадрам: одинаков для шагов подсказок и поиска. */
   const pairBlock = (
@@ -631,6 +767,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
                 Другой кадр
               </button>
             </div>
+            {cornersBlock}
             {pairBlock}
           </>
         )}
@@ -653,6 +790,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
                 Другой кадр
               </button>
             </div>
+            {cornersBlock}
             {pairBlock}
           </div>
         )}
