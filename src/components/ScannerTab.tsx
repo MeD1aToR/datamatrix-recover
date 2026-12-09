@@ -1,24 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
-import { readableSizes } from '../lib/dmRecover';
-import { recoverSymbolReport } from '../lib/dmPipeline';
-import { enhanceVariants, estimateSharpness } from '../lib/preprocess';
-import {
-  collectSymbolHypotheses,
-  decodeErrorHint,
-  isDecoded,
-  isGs1,
-  readDataMatrix,
-  recoverDataMatrix,
-  sizeHypotheses,
-  type RecoveredResult,
-} from '../lib/scan';
+import { estimateSharpness } from '../lib/preprocess';
+import { isGs1, scannerWasmUrl, type RecoveredResult } from '../lib/scan';
 import { useCameraScanner, type CameraScanner } from '../hooks/useCameraScanner';
 import { useDeepSearch } from '../hooks/useDeepSearch';
 import { usePairSearch } from '../hooks/usePairSearch';
+import { useRecover } from '../hooks/useRecover';
 import { useRepair } from '../hooks/useRepair';
-import { detectCorners, scaleCorners } from '../lib/dmPairFrames';
+import { scaleCorners } from '../lib/dmPairFrames';
 import type { ModuleRef } from '../lib/dmRepair';
 import BusyButton from './BusyButton';
 import PairRecovery from './PairRecovery';
@@ -202,6 +192,11 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   /** Починка символа: отметка повреждённых мест, счёт в отдельном потоке. */
   const repair = useRepair();
   /**
+   * Восстановление: чтение кадра, восстановление по подсказкам и по указанным
+   * углам — в отдельном потоке, главный поток не замирает.
+   */
+  const recover = useRecover();
+  /**
    * Идёт ли хоть одна тяжёлая работа.
    *
    * Пока она идёт, кнопки заблокированы: иначе можно запустить вторую копию
@@ -213,7 +208,8 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     preparing ||
     deep.state.running ||
     pair.state.running ||
-    repair.state.running;
+    repair.state.running ||
+    recover.state.running;
   /** Открыта ли разметка повреждённых мест. */
   const [repairTarget, setRepairTarget] = useState<{
     corners: SymbolCorners;
@@ -341,51 +337,48 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       setPreview(imageData);
       setPreviewName(file.name);
 
-      // Сначала исходный кадр, затем улучшенные варианты и разные бинаризаторы.
-      const variants = [
-        { label: 'исходник', imageData },
-        ...enhanceVariants(imageData),
-      ];
-      const binarizers = ['LocalAverage', 'GlobalHistogram', 'FixedThreshold'] as const;
-      let failure = null;
-
-      for (const variant of variants) {
-        for (const binarizer of binarizers) {
-          const results = await readDataMatrix(variant.imageData, {
-            binarizer,
-            returnErrors: true,
+      // Чтение идёт в отдельном потоке: исходный кадр, улучшенные варианты
+      // и разные бинаризаторы — это тяжело, интерфейс не должен замирать.
+      const answer = await recover.run({
+        kind: 'read',
+        data: imageData.data.slice().buffer,
+        width: imageData.width,
+        height: imageData.height,
+        wasmUrl: scannerWasmUrl(),
+      });
+      const found = answer && answer.kind === 'read' ? answer.found : null;
+      if (found) {
+        onCode({
+          text: found.text,
+          symbologyIdentifier: found.symbologyIdentifier,
+          contentType: found.contentType,
+          source: 'file',
+        });
+        // Код прочитан, но без режима GS1 (]d2): zxing-cpp не умеет ставить
+        // FNC1 в первую позицию, поэтому читает его обычным текстом. Для
+        // «Честного знака» такой код не подходит, а с GTIN и SN из этикетки
+        // приложение восстанавливает настоящий код — с подписью. Значит,
+        // переходим к вводу подсказок сами, без лишнего клика.
+        if (!isGs1(found)) {
+          setPhotoNote({
+            text:
+              'Код прочитан, но как обычный текст — без режима GS1 (метка FNC1). ' +
+              'Введите GTIN и серийный номер с этикетки: по ним код восстанавливается ' +
+              'в настоящем виде, вместе с криптографической подписью.',
+            kind: 'warn',
           });
-          const found = results.find(isDecoded);
-          if (found) {
-            onCode(toCode(found, 'file'));
-            // Код прочитан, но без режима GS1 (]d2): zxing-cpp не умеет ставить
-            // FNC1 в первую позицию, поэтому читает его обычным текстом. Для
-            // «Честного знака» такой код не подходит, а с GTIN и SN из этикетки
-            // приложение восстанавливает настоящий код — с подписью. Значит,
-            // переходим к вводу подсказок сами, без лишнего клика.
-            if (!isGs1(found)) {
-              setPhotoNote({
-                text:
-                  'Код прочитан, но как обычный текст — без режима GS1 (метка FNC1). ' +
-                  'Введите GTIN и серийный номер с этикетки: по ним код восстанавливается ' +
-                  'в настоящем виде, вместе с криптографической подписью.',
-                kind: 'warn',
-              });
-              setStep('hints');
-            }
-            return;
-          }
-          failure = results.find((r) => r.error) ?? failure;
+          setStep('hints');
         }
+        return;
       }
 
       // Не прочиталось: показываем, что делать дальше. Символ на кадре может
       // быть — тогда это предупреждение («код найден, но не читается»), а не
       // ошибка «кода нет»: их различать нужно, чтобы не спутать.
-      const hint = failure ? decodeErrorHint(failure) : null;
+      const failure = answer && answer.kind === 'read' ? answer.failure : null;
       setPhotoNote(
-        hint
-          ? { text: hint, kind: 'warn' }
+        failure
+          ? { text: failure, kind: 'warn' }
           : {
               text: 'Код на фото не распознан. Введите GTIN и серийный номер с этикетки — по ним код восстанавливается точно.',
               kind: 'danger',
@@ -416,16 +409,31 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
 
   /** Шаг 3: восстановление по введённым GTIN и SN. */
   const runRecovery = async () => {
-    setRecovering(true);
+    const fromPhoto = lastPhotoRef.current;
+    const frame = fromPhoto ?? cameraFrame ?? scanner.capture();
+    if (!frame) {
+      setRecoveryNote('Нет кадра: загрузите фото кода или включите камеру.');
+      return;
+    }
     setRecoveryNote(null);
+    setRecovering(true);
     try {
-      const fromPhoto = lastPhotoRef.current;
-      const frame = fromPhoto ?? cameraFrame ?? scanner.capture();
-      if (!frame) {
-        setRecoveryNote('Нет кадра: загрузите фото кода или включите камеру.');
+      // Восстановление считается в отдельном потоке: перебор сеток и стираний
+      // слов занимает секунды, интерфейс должен оставаться живым.
+      const answer = await recover.run({
+        kind: 'hints',
+        data: frame.data.slice().buffer,
+        width: frame.width,
+        height: frame.height,
+        hints: hints(),
+        wasmUrl: scannerWasmUrl(),
+      });
+      if (!answer || answer.kind !== 'hints') {
+        setRecoveryNote('Восстановить не удалось: восстановление не ответило.');
+        setStep('deep');
         return;
       }
-      const outcome = await recoverDataMatrix(frame, hints());
+      const outcome = answer.outcome;
       if (!outcome.result) {
         setRecoveryNote(`Восстановить не удалось: ${outcome.problems[0]}`);
         setStep('deep');
@@ -518,46 +526,32 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     setPreparing(true);
     setRecoveryNote(null);
     try {
-      const frame = {
-        data: first.data,
-        width: first.width,
-        height: first.height,
-      };
-      // Указанные пользователем углы важнее найденных автоматически: человек
-      // показал символ точно, а детектор на размытом снимке часто промахивается.
+      // Подготовка тяжёлая: гипотезы о положении символа и размеры, при которых
+      // код читается, считаются в отдельном потоке.
       const corners = firstCorners();
-      const hypotheses = corners
-        ? sizeHypotheses(frame, corners, SYMBOL_SIZES, hints())
-        : await collectSymbolHypotheses(first, hints());
-      if (corners) {
-        // Размер, при котором код читается, — главный признак: по остальным
-        // кадры расходятся в десятках слов и Reed-Solomon не справляется.
-        // Второй кадр — тот же символ, поэтому его читаемый размер подходит и
-        // для первого кадра.
-        const readable = new Set(readableSizes(frame, corners, SYMBOL_SIZES, hints()));
-        const secondCorners =
-          manualSecond ??
-          scaleCorners(corners, first, pairFrame) ??
-          detectCorners(pairFrame, SYMBOL_SIZES[0]);
-        if (secondCorners) {
-          for (const size of readableSizes(pairFrame, secondCorners, SYMBOL_SIZES, hints())) {
-            readable.add(size);
-          }
-        }
-        hypotheses.sort((a, b) => {
-          const ra = readable.has(a.size) ? 1 : 0;
-          const rb = readable.has(b.size) ? 1 : 0;
-          if (ra !== rb) return rb - ra;
-          return b.score - a.score;
-        });
-        // 36×36 — основной размер маркировки: если размер не подтвердился
-        // читаемостью, его всё равно стоит попробовать раньше прочих.
-        const index36 = hypotheses.findIndex((h) => h.size === SYMBOL_SIZES[0]);
-        if (index36 > 0) {
-          const [main] = hypotheses.splice(index36, 1);
-          hypotheses.splice(1, 0, main);
-        }
+      const answer = await recover.run({
+        kind: 'pairPrep',
+        first: {
+          data: first.data.slice().buffer,
+          width: first.width,
+          height: first.height,
+        },
+        corners: corners ?? undefined,
+        second: {
+          data: pairFrame.data.slice().buffer,
+          width: pairFrame.width,
+          height: pairFrame.height,
+        },
+        secondCorners: manualSecond ?? undefined,
+        sizes: SYMBOL_SIZES,
+        hints: hints(),
+        wasmUrl: scannerWasmUrl(),
+      });
+      if (!answer || answer.kind !== 'pairPrep') {
+        setRecoveryNote('Не удалось подготовить кадры к восстановлению.');
+        return;
       }
+      const hypotheses = answer.hypotheses;
       if (!hypotheses.length) {
         setRecoveryNote(
           'На первом кадре не нашлось символа — укажите его углы вручную.',
@@ -580,17 +574,26 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   };
 
   /** Восстановление по указанным вручную углам: один кадр, без перебора пары. */
-  const runManualCorners = () => {
+  const runManualCorners = async () => {
     const first = lastPhotoRef.current ?? cameraFrame;
     const corners = firstCorners();
     if (!first || !corners) return;
     setRecovering(true);
     try {
-      const report = recoverSymbolReport(
-        { data: first.data, width: first.width, height: first.height },
+      const answer = await recover.run({
+        kind: 'corners',
+        data: first.data.slice().buffer,
+        width: first.width,
+        height: first.height,
         corners,
-        hints(),
-      );
+        hints: hints(),
+        wasmUrl: scannerWasmUrl(),
+      });
+      if (!answer || answer.kind !== 'corners') {
+        setRecoveryNote('По указанным углам код не прочитался: восстановление не ответило.');
+        return;
+      }
+      const report = answer.report;
       if (report.code) {
         onCode(
           toRecoveredCode(
@@ -631,21 +634,42 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     try {
       const manual = firstCorners();
       if (manual) {
-        const frame = { data: first.data, width: first.width, height: first.height };
         // Размер символа подтверждаем читаемостью: на размытом снимке
         // структурная оценка выбирает неверный размер, и сетка ложится мимо
         // символа — отметки уходят в finder-зону, а слова не находятся.
-        let size = readableSizes(frame, manual, SYMBOL_SIZES, hints())[0] ?? null;
-        if (size === null && pairFrame) {
+        // Подсчёт идёт в отдельном потоке: он перебирает сетки и правит слова.
+        const frames: {
+          data: ArrayBuffer;
+          width: number;
+          height: number;
+          corners?: SymbolCorners;
+        }[] = [
+          {
+            data: first.data.slice().buffer,
+            width: first.width,
+            height: first.height,
+            corners: manual,
+          },
+        ];
+        if (pairFrame) {
           // Символ один и тот же: размер подтверждает читаемый второй кадр.
-          const secondCorners =
-            manualSecond ??
-            scaleCorners(manual, first, pairFrame) ??
-            detectCorners(pairFrame, SYMBOL_SIZES[0]);
-          if (secondCorners) {
-            size = readableSizes(pairFrame, secondCorners, SYMBOL_SIZES, hints())[0] ?? null;
-          }
+          frames.push({
+            data: pairFrame.data.slice().buffer,
+            width: pairFrame.width,
+            height: pairFrame.height,
+            corners: manualSecond ?? undefined,
+          });
         }
+        const answer = await recover.run({
+          kind: 'sizes',
+          frames,
+          transfer: { corners: manual, width: first.width, height: first.height },
+          sizes: SYMBOL_SIZES,
+          hints: hints(),
+          wasmUrl: scannerWasmUrl(),
+        });
+        const readable = answer && answer.kind === 'sizes' ? answer.sizes : [];
+        let size = readable.find((list) => list.length)?.[0] ?? null;
         if (size === null) {
           // Размер не подтвердился читаемостью: у маркировки «Честного знака»
           // он всегда 36×36, и структурная оценка на размытом снимке врёт.
@@ -660,8 +684,19 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         setRepairTarget({ corners: manual, size });
         return;
       }
-      const hypotheses = await collectSymbolHypotheses(first, hints());
-      const best = hypotheses[0];
+      // Углов нет: символ ищет детектор — это тоже считается в отдельном потоке.
+      const answer = await recover.run({
+        kind: 'pairPrep',
+        first: {
+          data: first.data.slice().buffer,
+          width: first.width,
+          height: first.height,
+        },
+        sizes: SYMBOL_SIZES,
+        hints: hints(),
+        wasmUrl: scannerWasmUrl(),
+      });
+      const best = answer && answer.kind === 'pairPrep' ? answer.hypotheses[0] : null;
       if (!best) {
         setRecoveryNote('Символ не найден — укажите его углы вручную, потом почините.');
         return;

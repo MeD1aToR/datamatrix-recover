@@ -30,15 +30,32 @@ import { structureCorrelation } from './dmScore';
 
 let prepared = false;
 
-/** Настраивает загрузку wasm из public/wasm. Вызывается один раз. */
-export function prepareScanner(): void {
+/**
+ * Адрес wasm-модуля декодера: он лежит рядом с приложением, не на CDN.
+ *
+ * В воркере document нет, поэтому адрес передают туда из главного потока.
+ */
+export function scannerWasmUrl(): string {
+  return new URL('wasm/zxing_reader.wasm', document.baseURI).href;
+}
+
+/**
+ * Настраивает загрузку wasm из public/wasm. Вызывается один раз.
+ *
+ * В воркере document нет: адрес wasm приходит аргументом, из главного потока.
+ * Если адреса нет (например, в Node, где wasm готовят заранее), модуль не
+ * трогаем — подготовленный модуль остаётся в силе.
+ */
+export function prepareScanner(wasmUrl?: string): void {
   if (prepared) return;
+  const url = wasmUrl ?? (typeof document === 'undefined' ? null : scannerWasmUrl());
+  if (!url) return;
   prepared = true;
   prepareZXingModule({
     overrides: {
       locateFile: (path: string, prefix: string) => {
         if (path.endsWith('.wasm')) {
-          return new URL('wasm/zxing_reader.wasm', document.baseURI).href;
+          return url;
         }
         return prefix + path;
       },
@@ -104,7 +121,7 @@ export function isDecoded(result: ReadResult): boolean {
  * ]d2 — GS1-режим (FNC1 в первой позиции). ]d0 — обычный Data Matrix без FNC1:
  * читается как текст, GS1-валидатор его отвергнет. ]d7 / ]d8 — DMRE.
  */
-export function isGs1(result: ReadResult): boolean {
+export function isGs1(result: { symbologyIdentifier?: string | null }): boolean {
   return result.symbologyIdentifier === ']d2' || result.symbologyIdentifier === ']d8';
 }
 

@@ -19,16 +19,17 @@ export function toGrayscale(imageData: ImageData): Gray {
 }
 
 function grayToImageData(gray: Gray, width: number, height: number): ImageData {
-  const out = new ImageData(width, height);
-  const d = out.data;
+  // Картинка собирается вручную, без конструктора ImageData: его нет ни в
+  // воркере, ни в Node, а нужен только доступ к пикселям.
+  const out = new Uint8ClampedArray(gray.length * 4);
   for (let p = 0, i = 0; p < gray.length; p += 1, i += 4) {
     const v = gray[p];
-    d[i] = v;
-    d[i + 1] = v;
-    d[i + 2] = v;
-    d[i + 3] = 255;
+    out[i] = v;
+    out[i + 1] = v;
+    out[i + 2] = v;
+    out[i + 3] = 255;
   }
-  return out;
+  return { data: out, width, height } as ImageData;
 }
 
 /** Растяжение контраста по перцентилям — убирает «серую пелену» плохого освещения. */
