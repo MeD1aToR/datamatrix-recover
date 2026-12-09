@@ -9,6 +9,7 @@ import { encodeAscii, GS } from '../gs1';
 import { diagnoseGrid, readMatrix } from '../dmRecover';
 import { recoverFromDetector, recoverSymbolReport } from '../dmPipeline';
 import { fitCornersByKnown } from '../dmPrefix';
+import { runDeepSearch } from '../dmDeep';
 import { type Frame } from '../pixels';
 
 /**
@@ -206,13 +207,19 @@ it('фото 4: без подписи код не восстанавливает
  * обычный детектор не читает. Зато сплошные края шаблона на снимке видны
  * чётко — значит, квад можно поставить на место по структуре символа.
  *
- * Содержимое при этом размыто наполовину: 28% битов известной части кода
- * читается неверно, и слов, испорченных больше, чем выдерживает ECC, — подпись
- * не восстановить никаким алгоритмом. Но символ найден, и приложение обязано
- * сказать об этом прямо.
+ * Символ на кадре изогнут: квад из четырёх углов такую изогнутость не
+ * описывает, и половина модулей читается со сдвигом (96 модулей из 1024 —
+ * при кваде; 11 — при деформированной сетке). С деформацией сетки слов
+ * остаётся меньше, чем выдерживает ECC, и код восстанавливается целиком —
+ * вместе с криптографической подписью.
+ *
+ * Серийный номер на этикетке — 000006JLIGQDQ, с буквой I и шестью цифрами.
  */
 const PHOTO_2 = `${SAMPLES}/user2_full.png`;
-const HINTS_2 = { gtin: '04660153658471', sn: '00006JL1GQDQ' };
+const HINTS_2 = { gtin: '04660153658471', sn: '000006JLIGQDQ' };
+
+/** Ожидаемое содержимое фото 2 — по ручной реставрации символа. */
+const EXPECTED_PHOTO_2 = `010466015365847121000006JLIGQDQ${String.fromCharCode(GS)}91EE11${String.fromCharCode(GS)}92DlquiZFgBK2KzY6h27x9DEcd3lWoPra4bvovNY/tfbk=`;
 
 it('фото 2: повёрнутый символ доводится по finder-шаблону и известной части кода', () => {
   if (!existsSync(PHOTO_2)) return;
@@ -239,3 +246,19 @@ it('фото 2: повёрнутый символ доводится по finder
   expect(side).toBeGreaterThan(180);
   expect(side).toBeLessThan(260);
 });
+
+it('фото 2: код восстанавливается глубоким поиском вместе с подписью', () => {
+  if (!existsSync(PHOTO_2)) return;
+  const frame = loadFrame(PHOTO_2);
+  const started = Date.now();
+  const result = runDeepSearch(frame, HINTS_2, { hypotheses: 8, deep: 8 });
+  console.log(
+    `фото 2: глубокий поиск — ${Date.now() - started} мс, ` +
+      `код ${result.code ? 'восстановлен' : 'не восстановлен'}`,
+  );
+  expect(result.code, result.problems.join(' ')).not.toBeNull();
+  // Подпись (92) — обязательная часть кода: без неё это не восстановление.
+  expect(result.code?.text).toBe(EXPECTED_PHOTO_2);
+  expect(result.code?.confirmed.gtin).toBe(true);
+  expect(result.code?.confirmed.sn).toBe(true);
+}, 600_000);

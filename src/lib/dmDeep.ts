@@ -21,6 +21,7 @@
 import { wordModulesOf, type SymbolInfo } from './dm';
 import { detectCandidatesBySize, SIZE_PRIORITY } from './dmDetect';
 import { SHARPEN_SETTINGS, sharpen } from './dmDeconv';
+import { fitNodesByKnown, sampleNodesGrid, type GridNodes } from './dmDeform';
 import { normalizeGrid } from './dmLocal';
 import { fitCornersByKnown, prefixBits, prefixGridAgreement, symbolAgreement } from './dmPrefix';
 import {
@@ -89,6 +90,8 @@ export interface DeepGrid {
   corners: SymbolCorners;
   /** Совпадение с известным началом кода: 0..1. */
   prefix: number;
+  /** Узлы деформированной сетки (если доводка по деформации сработала). */
+  nodes?: GridNodes;
 }
 
 /** Сдвиги сетки от -0.5 до 0.5 с заданным шагом. */
@@ -350,11 +353,31 @@ export function runDeepSearch(
   pairs.sort((a, b) => b.agreement - a.agreement);
   const candidates = pairs.slice(0, deepCount);
 
-  // 4. Разбор лучших сеток — со всеми стадиями восстановления.
+  // 4. Доводка сетки по деформации. Символ на фотографии обычно изогнут, и
+  //    квад из четырёх углов такую изогнутость не описывает: половина модулей
+  //    читается со сдвигом, и символ не читается вовсе. Узлы сетки доводятся
+  //    по известной части кода.
+  const deformed = candidates
+    .map((pair) => {
+      if (!hints?.gtin) return pair;
+      const shot = shotOf(pair.setting);
+      const fitted = fitNodesByKnown(shot, pair.grid.corners, pair.grid.size, hints);
+      const win = windowRadius(pair.grid.corners, pair.grid.size);
+      const values = sampleNodesGrid(shot, fitted.nodes, pair.grid.size, win);
+      const agreement = prefixGridAgreement(
+        values,
+        pair.grid.size,
+        prefixBits(pair.grid.size, hints),
+      );
+      return { ...pair, grid: { ...pair.grid, nodes: fitted.nodes }, agreement };
+    })
+    .sort((a, b) => b.agreement - a.agreement);
+
+  // 5. Разбор лучших сеток — со всеми стадиями восстановления.
   const stages = ['plain', 'structure', 'hints', 'erasures', 'soft'] as const;
-  const deepTotal = candidates.length * stages.length;
+  const deepTotal = deformed.length * stages.length;
   let deepDone = 0;
-  for (const pair of candidates) {
+  for (const pair of deformed) {
     if (options.isCancelled?.()) break;
     if (timeLimitMs && Date.now() - startedAt > timeLimitMs) break;
     report({
@@ -368,9 +391,13 @@ export function runDeepSearch(
     const shot = shotOf(pair.setting);
     const raw = pair.grid;
     // Доводка сетки по известному началу кода — точная сетка важнее эвристики.
-    const grid = calibrate ? calibrateGrid(shot, raw, hints) : raw;
+    // Деформированная сетка уже сдвинута: узлы и есть сетка, калибровать её
+    // отдельно не нужно.
+    const grid = raw.nodes ? raw : calibrate ? calibrateGrid(shot, raw, hints) : raw;
     const win = windowRadius(grid.corners, grid.size);
-    const values = sampleGrid(shot, grid.corners, grid.size, grid.du, grid.dv, win);
+    const values = grid.nodes
+      ? sampleNodesGrid(shot, grid.nodes, grid.size, win)
+      : sampleGrid(shot, grid.corners, grid.size, grid.du, grid.dv, win);
     const matrix = matrixFromValues(values, grid.size);
     for (const stage of stages) {
       deepDone += 1;
