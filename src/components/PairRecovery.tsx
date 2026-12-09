@@ -47,17 +47,19 @@ export default function PairRecovery({
   onCancel,
 }: PairRecoveryProps) {
   return (
-    <div className="notice info" style={{ marginTop: 12 }}>
-      <strong>Второй кадр.</strong>{' '}
-      Если снимок размыт, добавьте его восстановленную версию — тот же кадр,
-      увеличенный или обработанный в редакторе. Приложение сравнит оба кадра там, где
-      один справляется, и восстановит код по тому, что они показывают вместе.
-      <div className="hint" style={{ marginTop: 6 }}>
-        Второй кадр должен быть тем же снимком — в другом размере или с другой обработкой.
-        Тогда углы символа переносятся на него сами; если кадр снят иначе, укажите углы
-        на нём отдельно.
+    <div className="stack" style={{ marginTop: 12 }}>
+      <div className="notice info">
+        <strong>Второй кадр.</strong> Если снимок размыт, добавьте его восстановленную
+        версию — тот же кадр, увеличенный или обработанный в редакторе. Приложение
+        сравнит оба кадра там, где один справляется, и восстановит код по тому, что они
+        показывают вместе.
+        <div className="hint">
+          Второй кадр должен быть тем же снимком — в другом размере или с другой
+          обработкой. Тогда углы символа переносятся на него сами; если кадр снят иначе,
+          укажите углы на нём отдельно.
+        </div>
       </div>
-      <div className="button-row" style={{ marginTop: 10 }}>
+      <div className="button-row">
         <button className="btn" onClick={onChoose} disabled={disabled || running}>
           {hasSecond ? 'Выбрать другой' : 'Выбрать реставрацию'}
         </button>
@@ -65,11 +67,7 @@ export default function PairRecovery({
           {running ? 'Восстанавливаем…' : 'Восстановить по двум кадрам'}
         </button>
       </div>
-      {hasSecond && (
-        <div className="hint" style={{ marginTop: 6 }}>
-          Второй кадр: {secondName}
-        </div>
-      )}
+      {hasSecond && <div className="hint">Второй кадр: {secondName}</div>}
       {secondPreview}
       {running && progress && (
         <div className="deep-progress">
@@ -89,11 +87,7 @@ export default function PairRecovery({
           </button>
         </div>
       )}
-      {!running && problems.length > 0 && (
-        <div className="hint" style={{ marginTop: 8 }}>
-          {problems[0]}
-        </div>
-      )}
+      {!running && problems.length > 0 && <div className="hint">{problems[0]}</div>}
     </div>
   );
 }

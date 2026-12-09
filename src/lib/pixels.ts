@@ -11,8 +11,35 @@ export interface Point {
 export interface SymbolCorners {
   topLeft: Point;
   topRight: Point;
-  bottomLeft: Point;
   bottomRight: Point;
+  bottomLeft: Point;
+}
+
+/**
+ * Точка клика по холсту в пикселях кадра.
+ *
+ * Изображение вписано в поле холста по object-fit: contain, поэтому поле может
+ * быть шире картинки: по краям остаётся пустое место, и клик по нему не должен
+ * считаться попаданием в кадр. Отступы и масштаб учитываются здесь — без них
+ * точки встают не под курсором.
+ *
+ * null — клик мимо изображения.
+ */
+export function canvasPoint(
+  canvas: HTMLCanvasElement,
+  rect: DOMRect,
+  clientX: number,
+  clientY: number,
+): Point | null {
+  if (!rect.width || !rect.height) return null;
+  const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+  if (!scale) return null;
+  const offsetX = (rect.width - canvas.width * scale) / 2;
+  const offsetY = (rect.height - canvas.height * scale) / 2;
+  const x = (clientX - rect.left - offsetX) / scale;
+  const y = (clientY - rect.top - offsetY) / scale;
+  if (x < 0 || y < 0 || x > canvas.width || y > canvas.height) return null;
+  return { x, y };
 }
 
 /** Растр кадра: достаточно data/width/height. */

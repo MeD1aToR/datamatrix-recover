@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { SymbolCorners } from '../lib/dmRecover';
+import { canvasPoint } from '../lib/pixels';
 
 /**
  * Разметка углов символа вручную.
@@ -28,19 +29,13 @@ export default function SymbolCornersPicker({ frame, onCancel, onDone }: SymbolC
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [points, setPoints] = useState<{ x: number; y: number }[]>([]);
 
-  /** Перевод координат клика в пиксели кадра. */
+  /** Перевод клика в пиксели кадра: изображение вписано в поле холста, отступы учитываются. */
   const toFramePoint = useCallback(
     (event: React.MouseEvent<HTMLCanvasElement>) => {
       const canvas = canvasRef.current;
       if (!canvas) return null;
       const rect = canvas.getBoundingClientRect();
-      if (!rect.width) return null;
-      const scaleX = canvas.width / rect.width;
-      const scaleY = canvas.height / rect.height;
-      return {
-        x: Math.max(0, Math.min(canvas.width - 1, (event.clientX - rect.left) * scaleX)),
-        y: Math.max(0, Math.min(canvas.height - 1, (event.clientY - rect.top) * scaleY)),
-      };
+      return canvasPoint(canvas, rect, event.clientX, event.clientY);
     },
     [],
   );

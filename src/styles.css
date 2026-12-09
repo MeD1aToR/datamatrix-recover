@@ -452,14 +452,20 @@ label.field > span {
   font-size: 0.82rem;
 }
 
+/*
+ * Блок подсказки. Именно блок, а не строка: иначе текст внутри становится
+ * отдельными элементами строки и сжимается в узкие колонки.
+ */
 .notice {
   border-radius: var(--radius-sm);
   padding: 10px 12px;
   font-size: 0.85rem;
   margin-bottom: 8px;
-  display: flex;
-  gap: 8px;
-  align-items: flex-start;
+  display: block;
+}
+
+.notice > * + * {
+  margin-top: 8px;
 }
 
 .notice:last-child {

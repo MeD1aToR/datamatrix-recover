@@ -612,17 +612,19 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     needsHintsRef.current = false;
   };
 
-  /** Блок указания углов символа вручную. */
+  /** Блок указания углов символа вручную и починки вручную. */
   const cornersBlock = (
-    <div className="notice info" style={{ marginTop: 12 }}>
-      <strong>Символ не нашёлся?</strong> Покажите, где он стоит: кликните по четырём его
-      углам, и приложение прочитает символ по указанному месту.
-      <div className="hint" style={{ marginTop: 6 }}>
-        Точнее всего указывать углы на том кадре, где символ видно резко — обычно это
-        реставрация. Углы с одного кадра переносятся на другой, если кадры отличаются
-        только размером.
+    <div className="stack" style={{ marginTop: 12 }}>
+      <div className="notice info">
+        <strong>Символ не нашёлся?</strong> Покажите, где он стоит: кликните по четырём
+        его углам — и приложение прочитает символ по указанному месту.
+        <div className="hint">
+          Точнее всего указывать углы на том кадре, где символ видно резко — обычно это
+          реставрация. Углы с одного кадра переносятся на другой, если кадры отличаются
+          только размером.
+        </div>
       </div>
-      <div className="button-row" style={{ marginTop: 10 }}>
+      <div className="button-row">
         <button
           className="btn"
           onClick={() => setPickerTarget((value) => (value === 'first' ? null : 'first'))}
@@ -642,21 +644,9 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
             Восстановить по указанным углам
           </button>
         )}
-        <button
-          className="btn"
-          onClick={() => void openRepair()}
-          disabled={busy || !(lastPhotoRef.current ?? cameraFrame)}
-        >
-          Починить вручную
-        </button>
-      </div>
-      <div className="hint" style={{ marginTop: 6 }}>
-        Починка — для снимков, где повреждений больше, чем Reed-Solomon исправляет
-        сам: вы отмечаете на снимке явно неверные модули, приложение стирает эти
-        слова и достраивает код по контрольным словам.
       </div>
       {(manualFirst || manualSecond) && !pickerTarget && (
-        <div className="hint" style={{ marginTop: 6 }}>
+        <div className="hint">
           Углы указаны: {manualFirst ? 'на снимке' : ''}
           {manualFirst && manualSecond ? ' и ' : ''}
           {manualSecond ? 'на реставрации' : ''}.
@@ -684,6 +674,21 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           }}
         />
       )}
+
+      <div className="notice info">
+        <strong>Повреждений больше, чем Reed-Solomon исправляет сам?</strong> Тогда
+        почините символ вручную: отметьте на снимке явно неверные модули — приложение
+        стерет слова, к которым они относятся, и достроит код по контрольным словам.
+      </div>
+      <div className="button-row">
+        <button
+          className="btn"
+          onClick={() => void openRepair()}
+          disabled={busy || !(lastPhotoRef.current ?? cameraFrame)}
+        >
+          Починить вручную
+        </button>
+      </div>
       {repairTarget && (lastPhotoRef.current ?? cameraFrame) && (
         <SymbolRepairPicker
           frame={lastPhotoRef.current ?? cameraFrame!}
@@ -695,7 +700,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         />
       )}
       {repair.state.running && (
-        <div className="notice info" style={{ marginTop: 10 }}>
+        <div className="notice info">
           Починка идёт: перебираются положения сетки и наборы стёртых слов.
         </div>
       )}

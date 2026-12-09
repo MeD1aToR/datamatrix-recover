@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { bySize, wordModulesOf } from '../lib/dm';
 import { repairPlan, wordsForModules, type ModuleRef, type RepairPlan } from '../lib/dmRepair';
 import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
-import { pointAt } from '../lib/pixels';
+import { pointAt, canvasPoint } from '../lib/pixels';
 
 /**
  * Починка символа: отметка повреждённых мест на снимке.
@@ -133,13 +133,14 @@ export default function SymbolRepairPicker({
       const canvas = canvasRef.current;
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
-      if (!rect.width) return;
-      const x = (event.clientX - rect.left) * (canvas.width / rect.width);
-      const y = (event.clientY - rect.top) * (canvas.height / rect.height);
+      // Изображение вписано в поле холста: отступы и масштаб учитываются,
+      // иначе отметка встаёт не под курсором.
+      const point = canvasPoint(canvas, rect, event.clientX, event.clientY);
+      if (!point) return;
       let best = -1;
       let bestDistance = moduleSize;
       centers.forEach((center, index) => {
-        const distance = Math.hypot(center.x - x, center.y - y);
+        const distance = Math.hypot(center.x - point.x, center.y - point.y);
         if (distance < bestDistance) {
           bestDistance = distance;
           best = index;
