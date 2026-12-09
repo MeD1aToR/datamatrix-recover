@@ -282,6 +282,74 @@ export function pointAt(corners: SymbolCorners, u: number, v: number): [number, 
   return project(corners)(u, v);
 }
 
+/**
+ * Фрагмент кадра с символом: прямоугольник по четырём углам, с запасом и увеличением.
+ *
+ * Для починки показывается не весь снимок, а только кусок с символом: на полной
+ * фотографии один модуль — несколько пикселей, повреждённое место не разглядеть.
+ */
+export interface SymbolView {
+  /** Левый край фрагмента в пикселях кадра. */
+  x: number;
+  /** Верхний край фрагмента в пикселях кадра. */
+  y: number;
+  /** Ширина фрагмента в пикселях кадра. */
+  width: number;
+  /** Высота фрагмента в пикселях кадра. */
+  height: number;
+  /** Во сколько раз фрагмент увеличен. */
+  zoom: number;
+}
+
+/** Запас вокруг углов символа, в модулях. */
+const VIEW_PAD_MODULES = 1.5;
+
+/** Ширина, к которой растягивается фрагмент, пикселей холста. */
+const VIEW_TARGET_WIDTH = 1200;
+
+/** Предел увеличения: дальше пиксели кадра не дают деталей. */
+const VIEW_MAX_ZOOM = 4;
+
+/**
+ * Фрагмент кадра с символом по указанным углам.
+ *
+ * Прямоугольник берётся по четырём углам с небольшим запасом, чтобы был виден
+ * весь символ вместе с рамкой. Увеличение подбирается так, чтобы фрагмент занял
+ * всю ширину холста, но не растягивался бесконечно.
+ */
+export function symbolView(
+  corners: SymbolCorners,
+  moduleSize: number,
+  frameWidth: number,
+  frameHeight: number,
+): SymbolView {
+  const points = [
+    pointAt(corners, 0, 0),
+    pointAt(corners, 1, 0),
+    pointAt(corners, 1, 1),
+    pointAt(corners, 0, 1),
+  ];
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [x, y] of points) {
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  const pad = moduleSize * VIEW_PAD_MODULES;
+  minX = Math.max(0, minX - pad);
+  minY = Math.max(0, minY - pad);
+  maxX = Math.min(frameWidth, maxX + pad);
+  maxY = Math.min(frameHeight, maxY + pad);
+  const width = Math.max(1, maxX - minX);
+  const height = Math.max(1, maxY - minY);
+  const zoom = Math.min(VIEW_MAX_ZOOM, Math.max(1, VIEW_TARGET_WIDTH / width));
+  return { x: minX, y: minY, width, height, zoom };
+}
+
 /** Средняя яркость в окне вокруг точки. */
 export function sampleAt(frame: Frame, x: number, y: number, win: number): number {
   let sum = 0;

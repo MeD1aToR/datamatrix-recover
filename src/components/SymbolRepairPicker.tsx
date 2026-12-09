@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { bySize, wordModulesOf } from '../lib/dm';
 import { repairPlan, wordsForModules, type ModuleRef, type RepairPlan } from '../lib/dmRepair';
 import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
-import { pointAt, canvasPoint } from '../lib/pixels';
+import { pointAt, canvasPoint, symbolView } from '../lib/pixels';
 
 /**
  * Починка символа: отметка повреждённых мест на снимке.
@@ -12,6 +12,10 @@ import { pointAt, canvasPoint } from '../lib/pixels';
  * исправляет. Человек видит, какие модули прочитаны неверно, и отмечает их —
  * приложение стирает слова, к которым относятся отмеченные модули, и
  * достраивает код по контрольным словам.
+ *
+ * Показывается не весь снимок, а только фрагмент, ограниченный указанными
+ * углами символа, и он увеличен: на полной фотографии модуль занимает несколько
+ * пикселей и повреждённое место не разглядеть.
  *
  * Подозрительные места подсвечены: приложение уже отметило те слова, которые
  * кажутся испорченными. Остаётся найти те, что не по алфавиту и не по
@@ -73,6 +77,14 @@ export default function SymbolRepairPicker({
     return Math.hypot(b.x - a.x, b.y - a.y) || 10;
   }, [centers]);
 
+  /**
+   * Фрагмент кадра с символом: по указанным углам, с запасом и увеличением.
+   */
+  const view = useMemo(
+    () => symbolView(corners, moduleSize, frame.width, frame.height),
+    [corners, moduleSize, frame.width, frame.height],
+  );
+
   /** Модули слов-подозреваемых. */
   const suggested = useMemo(() => {
     if (!plan) return new Set<number>();
@@ -84,29 +96,57 @@ export default function SymbolRepairPicker({
     return out;
   }, [plan, size]);
 
-  // Рисуем кадр, сетку символа, подсветку подозрительных мест и отметки.
+  // Рисуем фрагмент с символом, сетку, подсветку подозрительных мест и отметки.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.width = frame.width;
-    canvas.height = frame.height;
+    canvas.width = Math.max(1, Math.round(view.width * view.zoom));
+    canvas.height = Math.max(1, Math.round(view.height * view.zoom));
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.putImageData(frame, 0, 0);
 
-    const half = moduleSize / 2;
+    // Кадр целиком — источник, из него вырезается нужный кусок.
+    const source = document.createElement('canvas');
+    source.width = frame.width;
+    source.height = frame.height;
+    const sourceCtx = source.getContext('2d');
+    if (!sourceCtx) return;
+    sourceCtx.putImageData(frame, 0, 0);
+    ctx.drawImage(
+      source,
+      view.x,
+      view.y,
+      view.width,
+      view.height,
+      0,
+      0,
+      canvas.width,
+      canvas.height,
+    );
+
+    /** Точка кадра → точка холста. */
+    const toCanvas = (x: number, y: number) => ({
+      x: (x - view.x) * view.zoom,
+      y: (y - view.y) * view.zoom,
+    });
+
+    const cell = moduleSize * view.zoom;
+    const half = cell / 2;
+
     ctx.fillStyle = 'rgba(255, 176, 32, 0.45)';
     for (const index of suggested) {
       const center = centers[index];
       if (!center) continue;
-      ctx.fillRect(center.x - half, center.y - half, moduleSize, moduleSize);
+      const p = toCanvas(center.x, center.y);
+      ctx.fillRect(p.x - half, p.y - half, cell, cell);
     }
 
     ctx.fillStyle = 'rgba(229, 72, 77, 0.75)';
     for (const [row, col] of marks) {
       const center = centers[row * size + col];
       if (!center) continue;
-      ctx.fillRect(center.x - half, center.y - half, moduleSize, moduleSize);
+      const p = toCanvas(center.x, center.y);
+      ctx.fillRect(p.x - half, p.y - half, cell, cell);
     }
 
     // Контур символа: четыре угла.
@@ -120,12 +160,13 @@ export default function SymbolRepairPicker({
       pointAt(corners, 0, 1),
     ];
     cornersPoints.forEach(([x, y], index) => {
-      if (index === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      const p = toCanvas(x, y);
+      if (index === 0) ctx.moveTo(p.x, p.y);
+      else ctx.lineTo(p.x, p.y);
     });
     ctx.closePath();
     ctx.stroke();
-  }, [frame, centers, marks, moduleSize, suggested, size, corners]);
+  }, [frame, centers, marks, moduleSize, suggested, size, corners, view]);
 
   /** Клик по модулю — отметка или снятие отметки. */
   const handleClick = useCallback(
@@ -137,10 +178,13 @@ export default function SymbolRepairPicker({
       // иначе отметка встаёт не под курсором.
       const point = canvasPoint(canvas, rect, event.clientX, event.clientY);
       if (!point) return;
+      // Точка холста → точка кадра: обратно через вырезку и увеличение.
+      const frameX = view.x + point.x / view.zoom;
+      const frameY = view.y + point.y / view.zoom;
       let best = -1;
       let bestDistance = moduleSize;
       centers.forEach((center, index) => {
-        const distance = Math.hypot(center.x - point.x, center.y - point.y);
+        const distance = Math.hypot(center.x - frameX, center.y - frameY);
         if (distance < bestDistance) {
           bestDistance = distance;
           best = index;
@@ -154,7 +198,7 @@ export default function SymbolRepairPicker({
         return exists ? prev.filter(([r, c]) => !(r === row && c === col)) : [...prev, [row, col]];
       });
     },
-    [centers, moduleSize, size],
+    [centers, moduleSize, size, view],
   );
 
   const markedWords = wordsForModules(size, marks);
@@ -164,14 +208,15 @@ export default function SymbolRepairPicker({
       <div className="notice info">
         Отметьте модули, которые на снимке читаются неверно: оранжевым показаны
         места, которые приложение уже считает испорченными. Каждая отметка
-        стирает слово целиком — отмеченного модуля достаточно.
+        стирает слово целиком — отмеченного модуля достаточно. На картинке только
+        фрагмент с выделенными углами, увеличенный.
       </div>
       <canvas
         ref={canvasRef}
         onClick={handleClick}
         style={{
           width: '100%',
-          maxHeight: 420,
+          maxHeight: 560,
           objectFit: 'contain',
           borderRadius: 8,
           background: '#f2f0ec',
