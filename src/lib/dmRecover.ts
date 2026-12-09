@@ -61,8 +61,8 @@ export interface RecoveredCode {
   errors: number;
   /** Размер символа в модулях. */
   size: number;
-  /** Чем получено: обычное чтение, по стёртым словам, по подсказкам или мягкое чтение. */
-  mode: 'decoded' | 'erasures' | 'hints' | 'structure' | 'soft';
+  /** Чем получено: обычное чтение, по стёртым словам, по подсказкам, мягкое чтение или по двум кадрам. */
+  mode: 'decoded' | 'erasures' | 'hints' | 'structure' | 'soft' | 'pair';
   /** Найдены ли в тексте введённые значения (GTIN и SN). */
   confirmed: { gtin: boolean; sn: boolean };
 }

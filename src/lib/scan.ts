@@ -121,8 +121,8 @@ export interface ScanAttempt {
 export interface RecoveredResult {
   text: string;
   gs1: boolean;
-  /** Чем получено: обычное чтение, по стёртым словам, по подсказкам или мягкое чтение. */
-  mode: 'decoded' | 'erasures' | 'hints' | 'structure' | 'soft';
+  /** Чем получено: обычное чтение, по стёртым словам, по подсказкам, мягкое чтение или по двум кадрам. */
+  mode: 'decoded' | 'erasures' | 'hints' | 'structure' | 'soft' | 'pair';
   /** Сколько кодовых слов исправлено. */
   errors: number;
   /** Размер символа в модулях. */
