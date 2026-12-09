@@ -10,8 +10,22 @@ import {
   type ReaderOptions,
 } from 'zxing-wasm/reader';
 
-import { recoverFromDetector, recoverSymbolReport, type RecoveryHints } from './dmPipeline';
-import type { SymbolCorners } from './dmRecover';
+import {
+  recoverFromDetector,
+  recoverSymbolReport,
+  type RecoveryHints,
+} from './dmPipeline';
+import { bySize, type SymbolInfo } from './dm';
+import { detectCandidatesBySize } from './dmDetect';
+import {
+  prefixMismatch,
+  prefixProbes,
+  sampleGrid,
+  windowRadius,
+  type Frame,
+  type SymbolCorners,
+} from './dmRecover';
+import { structureCorrelation } from './dmScore';
 
 let prepared = false;
 
@@ -262,8 +276,116 @@ export async function recoverDataMatrix(
   };
 }
 
-/** Попытки чтения разными бинаризаторами; на первом успешном останавливаемся. */
-export async function readWithFallbacks(
+/** Гипотеза о положении символа на кадре. */
+export interface SymbolHypothesis {
+  /** Размер символа в модулях. */
+  size: number;
+  /** Углы символа. */
+  corners: SymbolCorners;
+  /** Откуда взята гипотеза — для отчёта. */
+  source: string;
+  /** Оценка качества гипотезы: больше — лучше. */
+  score: number;
+}
+
+/** Настройки сбора гипотез о положении символа. */
+export interface HypothesisOptions {
+  /** Какие размеры символа считать. */
+  sizes?: number[];
+  /** Бюджет времени на поиск детектором, мс. */
+  budgetMs?: number;
+  /** Сколько гипотез оставить. */
+  limit?: number;
+}
+
+/** Ожидаемое начало кода по введённому GTIN: FNC1 + AI(01) + пары цифр. */
+function gtinWords(gtin: string): number[][] {
+  const digits = gtin.replace(/\D/g, '');
+  if (digits.length < 8) return [];
+  const body: number[] = [];
+  for (let i = 0; i + 1 < digits.length; i += 2) {
+    body.push(130 + Number(digits.slice(i, i + 2)));
+  }
+  return [
+    [232, 131, ...body],
+    [232, ...body],
+  ];
+}
+
+/**
+ * Гипотезы о положении символа на кадре.
+ *
+ * Два источника: zxing (нашёл символ, хоть и не прочитал) и собственный
+ * детектор (находит сетку и на замазанном коде). Размер символа zxing не
+ * сообщает, поэтому он подбирается: сетка каждого типового размера сверяется
+ * со структурой символа, и остаётся тот, у кого связь полнее.
+ *
+ * Отбор — по известной части кода, если она введена, иначе по структуре.
+ */
+export async function collectSymbolHypotheses(
+  imageData: ImageData,
+  hints?: RecoveryHints,
+  options: HypothesisOptions = {},
+): Promise<SymbolHypothesis[]> {
+  prepareScanner();
+  const { sizes = [36, 32, 26, 22, 16], budgetMs = 1500, limit = 6 } = options;
+  const frame: Frame = {
+    data: imageData.data,
+    width: imageData.width,
+    height: imageData.height,
+  };
+  const out: SymbolHypothesis[] = [];
+  const seen = new Set<string>();
+
+  // zxing: символ найден (даже если не прочитан) — положение уже известно.
+  const binarizers: BinarizerName[] = ['LocalAverage', 'GlobalHistogram', 'FixedThreshold'];
+  for (const binarizer of binarizers) {
+    const results = await readBarcodes(imageData, baseReaderOptions({ binarizer, returnErrors: true }));
+    for (const result of results) {
+      const corners = result.position;
+      if (!corners) continue;
+      const key = `${Math.round(corners.topLeft.x)}:${Math.round(corners.topLeft.y)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      for (const size of sizes) {
+        const si = bySize(size);
+        const values = sampleGrid(frame, corners, size, 0, 0, windowRadius(corners, size));
+        const score = structureCorrelation((row, col) => values[row * size + col], si);
+        if (score > 0.25) {
+          out.push({ size, corners, source: 'zxing', score });
+        }
+      }
+    }
+  }
+
+  // Собственный детектор: находит сетку и на замазанном коде.
+  for (const [size, candidates] of detectCandidatesBySize(frame, sizes, { budgetMs })) {
+    for (const candidate of candidates.slice(0, 2)) {
+      out.push({ size, corners: candidate.corners, source: 'детектор', score: candidate.score });
+    }
+  }
+
+  if (!out.length) return [];
+
+  // Отбор по известной части кода: гипотеза, где читается GTIN, — настоящая.
+  const expected = hints?.gtin ? gtinWords(hints.gtin) : [];
+  if (expected.length) {
+    for (const hypothesis of out) {
+      const si: SymbolInfo = bySize(hypothesis.size);
+      const probes = prefixProbes(si, expected[0].length);
+      let mismatch = expected[0].length;
+      for (const words of expected) {
+        mismatch = Math.min(mismatch, prefixMismatch(frame, hypothesis.corners, si, probes, words));
+      }
+      hypothesis.score = -mismatch + hypothesis.score * 0.01;
+    }
+  }
+
+  out.sort((a, b) => b.score - a.score);
+  return out.slice(0, limit);
+}
+
+/** Попытки чтения разными бинаризаторами; на первом успешном останавливаемся. */export async function readWithFallbacks(
   imageData: ImageData,
   attempts: ScanOptions[] = defaultAttempts(),
 ): Promise<ScanAttempt[]> {

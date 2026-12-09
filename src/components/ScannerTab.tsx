@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RecoveryHints } from '../lib/dmRecover';
 import { enhanceVariants, estimateSharpness } from '../lib/preprocess';
 import {
+  collectSymbolHypotheses,
   decodeErrorHint,
   isDecoded,
   isGs1,
@@ -12,6 +13,8 @@ import {
 } from '../lib/scan';
 import { useCameraScanner, type CameraScanner } from '../hooks/useCameraScanner';
 import { useDeepSearch } from '../hooks/useDeepSearch';
+import { usePairSearch } from '../hooks/usePairSearch';
+import PairRecovery from './PairRecovery';
 import type { ReadResult } from 'zxing-wasm/reader';
 
 export interface ScannedCode {
@@ -89,12 +92,30 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   const [previewName, setPreviewName] = useState('');
   /** Кадр, снятый с камеры: по нему восстанавливаем по подсказкам. */
   const [cameraFrame, setCameraFrame] = useState<ImageData | null>(null);
+  /** Второй кадр — реставрация размытого снимка. */
+  const [pairFrame, setPairFrame] = useState<ImageData | null>(null);
+  const [pairName, setPairName] = useState('');
   const fileRef = useRef<HTMLInputElement>(null);
+  const pairFileRef = useRef<HTMLInputElement>(null);
   const lastPhotoRef = useRef<ImageData | null>(null);
   const previewRef = useRef<HTMLCanvasElement>(null);
+  const pairPreviewRef = useRef<HTMLCanvasElement>(null);
   const scannerRef = useRef<CameraScanner | null>(null);
   /** Переход к шагу подсказок делается один раз за попытку. */
   const needsHintsRef = useRef(false);
+
+  /** Восстановление по двум кадрам: перебор контрольных слов, с прогрессом. */
+  const pair = usePairSearch();
+
+  /** Рисуем второй кадр, чтобы было видно, что приложение возьмёт в пару. */
+  useEffect(() => {
+    const canvas = pairPreviewRef.current;
+    if (!canvas || !pairFrame) return;
+    canvas.width = pairFrame.width;
+    canvas.height = pairFrame.height;
+    const ctx = canvas.getContext('2d');
+    if (ctx) ctx.putImageData(pairFrame, 0, 0);
+  }, [pairFrame]);
 
   /** Рисуем текущий кадр, чтобы было видно, с чем работает сканер. */
   useEffect(() => {
@@ -170,6 +191,25 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       ),
     );
   }, [deep.state.code]);
+
+  // Код, восстановленный по двум кадрам, показываем как обычное восстановление.
+  useEffect(() => {
+    const found = pair.state.code;
+    if (!found) return;
+    onCode(
+      toRecoveredCode(
+        {
+          text: found.text,
+          gs1: found.gs1,
+          mode: found.mode,
+          errors: found.errors,
+          size: found.size,
+          confirmed: found.confirmed,
+        },
+        'file',
+      ),
+    );
+  }, [pair.state.code]);
 
   /** Камера в браузере доступна только в защищённом контексте (https или localhost). */
   const cameraAvailable = window.isSecureContext;
@@ -337,6 +377,70 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     deep.start(frame, hints());
   };
 
+  /** Второй кадр: реставрация размытого снимка. */
+  const handlePairFile = async (file: File) => {
+    setBusy(true);
+    try {
+      const bitmap = await createImageBitmap(file);
+      const scale = Math.min(1, 1400 / Math.max(bitmap.width, bitmap.height));
+      const w = Math.max(1, Math.round(bitmap.width * scale));
+      const h = Math.max(1, Math.round(bitmap.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('2D-контекст недоступен');
+      ctx.drawImage(bitmap, 0, 0, w, h);
+      const imageData = ctx.getImageData(0, 0, w, h);
+      bitmap.close?.();
+      setPairFrame(imageData);
+      setPairName(file.name);
+      setPhotoNote(null);
+      setRecoveryNote(
+        'Второй кадр загружен. Нажмите «Восстановить по двум кадрам» — перебор идёт в отдельном потоке.',
+      );
+    } catch (e) {
+      setRecoveryNote(`Не удалось загрузить второй кадр: ${(e as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** Восстановление по двум кадрам: перебор контрольных слов, решение — Reed-Solomon. */
+  const runPairSearch = async () => {
+    const first = lastPhotoRef.current ?? cameraFrame;
+    if (!first) {
+      setRecoveryNote('Нет первого кадра: загрузите фото кода или включите камеру.');
+      return;
+    }
+    if (!pairFrame) {
+      setRecoveryNote('Нет второго кадра: выберите реставрацию размытого снимка.');
+      return;
+    }
+    setBusy(true);
+    setRecoveryNote(null);
+    try {
+      const hypotheses = await collectSymbolHypotheses(first, hints());
+      if (!hypotheses.length) {
+        setRecoveryNote(
+          'На первом кадре не нашлось символа — укажите его углы вручную.',
+        );
+        return;
+      }
+      const frames = [first, pairFrame].map((imageData, index) => ({
+        label: index === 0 ? 'снимок' : pairName || 'реставрация',
+        data: imageData.data.slice().buffer,
+        width: imageData.width,
+        height: imageData.height,
+      }));
+      pair.start(frames, { hypotheses, hints: hints(), maxSpots: 16, timeLimitMs: 180_000 });
+    } catch (e) {
+      setRecoveryNote(`Не удалось запустить восстановление по двум кадрам: ${(e as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   /** Начать заново: другой кадр, другой код. */
   const restart = () => {
     setStep('frame');
@@ -345,9 +449,54 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     setPreview(null);
     setPreviewName('');
     setCameraFrame(null);
+    setPairFrame(null);
+    setPairName('');
     lastPhotoRef.current = null;
     needsHintsRef.current = false;
   };
+
+  /** Блок восстановления по двум кадрам: одинаков для шагов подсказок и поиска. */
+  const pairBlock = (
+    <>
+      <PairRecovery
+        hasSecond={!!pairFrame}
+        secondName={pairName}
+        secondPreview={
+          pairFrame ? (
+            <canvas
+              ref={pairPreviewRef}
+              style={{
+                width: '100%',
+                maxHeight: 160,
+                objectFit: 'contain',
+                borderRadius: 8,
+                background: '#f2f0ec',
+                marginTop: 8,
+              }}
+            />
+          ) : undefined
+        }
+        running={pair.state.running}
+        progress={pair.state.progress}
+        problems={pair.state.problems}
+        disabled={busy}
+        onChoose={() => pairFileRef.current?.click()}
+        onRun={() => void runPairSearch()}
+        onCancel={pair.cancel}
+      />
+      <input
+        ref={pairFileRef}
+        className="file-input"
+        type="file"
+        accept="image/*"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handlePairFile(file);
+          e.target.value = '';
+        }}
+      />
+    </>
+  );
 
   return (
     <>
@@ -482,6 +631,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
                 Другой кадр
               </button>
             </div>
+            {pairBlock}
           </>
         )}
 
@@ -503,6 +653,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
                 Другой кадр
               </button>
             </div>
+            {pairBlock}
           </div>
         )}
 
