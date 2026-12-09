@@ -32,6 +32,16 @@ export interface GridLevels {
 /** Радиус окна оценки уровней, в модулях. */
 export const DEFAULT_RADIUS = 3;
 
+/**
+ * Радиусы окна, которые перебираются при чтении символа.
+ *
+ * Окно должно быть не шире размытия снимка: в широком окне соседние модули
+ * попадают в оценку «бумаги» и «чернил», и на сильно размытом снимке уровни
+ * сближаются. На размытом фото узкое окно (1–2 модуля) читает символ втрое
+ * точнее широкого.
+ */
+export const NORMALIZE_RADII = [1, 2, 3];
+
 /** Минимальный контраст блока (в уровнях яркости), ниже которого блок считается однотонным. */
 const MIN_SPAN = 10;
 
@@ -110,6 +120,26 @@ export function normalizeGrid(
     const span = Math.max(1, paper[i] - ink[i]);
     out[i] = Math.max(0, Math.min(1, (paper[i] - values[i]) / span));
   }
+  return out;
+}
+
+/**
+ * Порог по локальным уровням: середина между бумагой и чернилами в каждой точке.
+ *
+ * Общий порог на снимке с перепадом освещения делит символ пополам, и код не
+ * читается вовсе. Локальный порог отделяет чернила от бумаги в каждом месте
+ * отдельно — им и меряется, прочитан ли модуль.
+ */
+export function localThreshold(
+  values: GridValues,
+  size: number,
+  radius: number = DEFAULT_RADIUS,
+  low = 0.15,
+  high = 0.85,
+): Float64Array {
+  const { paper, ink } = localLevels(values, size, radius, low, high);
+  const out = new Float64Array(size * size);
+  for (let i = 0; i < out.length; i += 1) out[i] = (paper[i] + ink[i]) / 2;
   return out;
 }
 

@@ -81,3 +81,50 @@ export function scoreStructure(
   const values = cells.map((cell) => sample(cell.row, cell.col));
   return scoreCells(values, cells);
 }
+
+/**
+ * Корреляция Пирсона снятой сетки с известной структурой символа: -1..1.
+ *
+ * Доля совпадений с порогом для оценки фазы сетки не годится: у сетки,
+ * сдвинутой на пол-модуля, модули читаются по границам, и доля совпадений
+ * остаётся такой же, как у настоящей. Корреляция на это не реагирует:
+ * у настоящей сетки связь полная (1.0), у сдвинутой — заметно слабее.
+ */
+export function correlationCells(values: ArrayLike<number>, cells: StructureCell[]): number {
+  if (!cells.length || values.length < cells.length) return 0;
+  const count = cells.length;
+  let sumV = 0;
+  let sumE = 0;
+  for (let i = 0; i < count; i += 1) {
+    sumV += values[i];
+    // Тёмный модуль — это 0, светлый — 1: так же, как в коде.
+    sumE += cells[i].dark ? 0 : 1;
+  }
+  const meanV = sumV / count;
+  const meanE = sumE / count;
+  let cov = 0;
+  let varV = 0;
+  let varE = 0;
+  for (let i = 0; i < count; i += 1) {
+    const dv = values[i] - meanV;
+    const de = (cells[i].dark ? 0 : 1) - meanE;
+    cov += dv * de;
+    varV += dv * dv;
+    varE += de * de;
+  }
+  if (!varV || !varE) return 0;
+  return cov / Math.sqrt(varV * varE);
+}
+
+/**
+ * Корреляция снятой сетки с известной структурой символа: -1..1.
+ * sample(row, col) — яркость в ячейке сетки.
+ */
+export function structureCorrelation(
+  sample: (row: number, col: number) => number,
+  si: SymbolInfo,
+): number {
+  const cells = structureCells(si);
+  const values = cells.map((cell) => sample(cell.row, cell.col));
+  return correlationCells(values, cells);
+}

@@ -26,7 +26,7 @@ import { normalizeGrid } from './dmLocal';
 import { fitCornersByKnown, prefixBits, prefixGridAgreement, symbolAgreement } from './dmPrefix';
 import {
   knownPrefixVariants,
-  matrixFromValues,
+  matrixForValues,
   readMatrixWithHints,
   sampleGrid,
   windowRadius,
@@ -398,7 +398,9 @@ export function runDeepSearch(
     const values = grid.nodes
       ? sampleNodesGrid(shot, grid.nodes, grid.size, win)
       : sampleGrid(shot, grid.corners, grid.size, grid.du, grid.dv, win);
-    const matrix = matrixFromValues(values, grid.size);
+    // Матрица — с подбором ширины окна локальных уровней: на размытом снимке
+    // общее деление на чёрное и белое не годится.
+    const matrix = matrixForValues(values, grid.size, hints).matrix;
     for (const stage of stages) {
       deepDone += 1;
       const result = readMatrixWithHints(matrix, grid.size, values, hints, stage);

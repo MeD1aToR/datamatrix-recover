@@ -26,9 +26,9 @@ import {
 import { contentFailure, contentProblems } from './dmContent';
 import { recoverByContext } from './dmContext';
 import { decodeHighLevel } from './dmDecode';
-import { normalizeGrid } from './dmLocal';
+import { matrixFromNorm, DEFAULT_RADIUS, NORMALIZE_RADII, normalizeGrid } from './dmLocal';
 import { base64Codewords, layoutVariants, paddingConsistent, paddingScore, tailWordCounts } from './dmLayout';
-import { scoreStructure, structureCells } from './dmScore';
+import { structureCells, structureCorrelation } from './dmScore';
 import { encodeHighLevel } from './dmEncode';
 import { encodeAscii } from './gs1';
 import { luma, otsu, pointAt, project, sampleAt, type Frame, type Point, type SymbolCorners } from './pixels';
@@ -79,6 +79,14 @@ const SHIFTS_PER_SIZE = 3;
 /** Сколько кандидатов пробуем на декодирование. */
 export const MAX_CANDIDATES = 24;
 
+/**
+ * Порог связи со структурой символа: ниже — сетка не годится.
+ *
+ * Порог низкий: у сильно повреждённого символа связь со структурой слабая,
+ * но правильная сетка всё равно лучше любой другой.
+ */
+const CANDIDATE_SCORE = 0.2;
+
 /** Радиус окна усреднения для сетки n x n. */
 export function windowRadius(corners: SymbolCorners, n: number): number {
   const side = Math.hypot(
@@ -123,7 +131,12 @@ export function sampleGrid(
 
 /**
  * Насколько снятая сетка совпадает с известной структурой символа
- * (finder и timing-паттерны): 0..1.
+ * (finder и timing-паттерны): -1..1.
+ *
+ * Метрика — корреляция Пирсона, а не доля совпадений с порогом: у сетки,
+ * сдвинутой на пол-модуля, доля совпадений остаётся такой же, как у настоящей
+ * (модули читаются по границам), и настоящая сетка выпадает из отбора.
+ * Корреляция на сдвиг реагирует: у настоящей сетки связь полная.
  */
 function structureScore(
   frame: Frame,
@@ -134,7 +147,7 @@ function structureScore(
   win: number,
 ): number {
   const n = symbolWidth(si);
-  return scoreStructure(
+  return structureCorrelation(
     (row, col) => cellValue(frame, corners, n, row, col, du, dv, win),
     si,
   );
@@ -315,8 +328,20 @@ export function collectCandidates(frame: Frame, corners: SymbolCorners): GridCan
         // Порог низкий: у сильно повреждённого символа структура читается
         // плохо, но правильная сетка всё равно даёт больше совпадений,
         // чем любая другая. Отсекаем совсем hopeless-варианты.
-        if (score > 0.3) found.push({ size, du, dv, score });
+        if (score > CANDIDATE_SCORE) found.push({ size, du, dv, score });
       }
+    }
+    // Нулевой сдвиг — самая естественная гипотеза: углы детектора указывают
+    // на край символа, и модули лежат ровно в этих границах. На размытом
+    // снимке связь со структурой слабее, поэтому нулевой сдвиг берётся
+    // всегда, а не только когда он обошёл другие по оценке.
+    if (!found.some((candidate) => candidate.du === 0 && candidate.dv === 0)) {
+      found.push({
+        size,
+        du: 0,
+        dv: 0,
+        score: structureScore(frame, corners, si, 0, 0, win),
+      });
     }
     found.sort((a, b) => b.score - a.score);
     candidates.push(...found.slice(0, SHIFTS_PER_SIZE));
@@ -349,11 +374,52 @@ export function topPerSize(candidates: GridCandidate[], perSize = 2, limit = 12)
   return out.slice(0, limit);
 }
 
+/**
+ * Отбор сеток, при котором каждый размер символа представлен.
+ *
+ * Настоящий размер символа заранее неизвестен, а общий отбор по оценке
+ * структуры выкидывает его в хвост: у сильно повреждённого снимка маленькие
+ * размеры выглядят лучше, и на настоящий размер кандидатов не остаётся.
+ * Поэтому сначала берётся лучшая сетка каждого размера, а остальные места
+ * достаются гипотезам по общей оценке.
+ */
+export function spreadPerSize(candidates: GridCandidate[], limit: number): GridCandidate[] {
+  const groups = new Map<number, GridCandidate[]>();
+  for (const candidate of candidates) {
+    const list = groups.get(candidate.size) ?? [];
+    list.push(candidate);
+    groups.set(candidate.size, list);
+  }
+  const key = (candidate: GridCandidate): string =>
+    `${candidate.size}:${candidate.du}:${candidate.dv}`;
+  const out: GridCandidate[] = [];
+  const taken = new Set<string>();
+  for (const list of groups.values()) {
+    list.sort((a, b) => b.score - a.score);
+    const best = list[0];
+    out.push(best);
+    taken.add(key(best));
+  }
+  const rest = candidates
+    .filter((candidate) => !taken.has(key(candidate)))
+    .sort((a, b) => b.score - a.score);
+  for (const candidate of rest) {
+    if (out.length >= limit) break;
+    out.push(candidate);
+  }
+  out.sort((a, b) => b.score - a.score);
+  return out.slice(0, limit);
+}
+
 /** Матрица 0/1 по яркостям ячеек. */
-export function matrixFromValues(values: Float64Array, size: number): number[][] {
+export function matrixFromValues(
+  values: Float64Array,
+  size: number,
+  radius: number = DEFAULT_RADIUS,
+): number[][] {
   // Локальные уровни бумаги и чернил: на снимке с перепадом освещения
   // общий порог делит символ пополам, и код не читается вовсе.
-  const norm = normalizeGrid(values, size);
+  const norm = normalizeGrid(values, size, radius);
   const threshold = otsu(values);
   const matrix: number[][] = [];
   for (let row = 0; row < size; row += 1) {
@@ -366,6 +432,270 @@ export function matrixFromValues(values: Float64Array, size: number): number[][]
     matrix.push(line);
   }
   return matrix;
+}
+
+/**
+ * Известные биты кода — по самому полному варианту состава.
+ *
+ * Варианты различаются составом (GTIN, серийный номер, серия). Берётся самый
+ * полный: короткий вариант при одинаковой доле совпадений выглядит не хуже,
+ * а знает меньше, и по нему сетка доводится хуже.
+ */
+function knownBits(
+  size: number,
+  hints?: RecoveryHints,
+): { row: number; col: number; bit: number }[] {
+  if (!hints?.gtin) return [];
+  const modules = wordModulesOf(bySize(size));
+  let best: { row: number; col: number; bit: number }[] = [];
+  for (const prefix of knownPrefixVariants(hints)) {
+    const known: { row: number; col: number; bit: number }[] = [];
+    for (let w = 0; w < prefix.length; w += 1) {
+      const group = modules[w];
+      if (!group) break;
+      for (let bit = 0; bit < 8; bit += 1) {
+        const [row, col] = group[bit];
+        known.push({ row, col, bit: (prefix[w] >> (7 - bit)) & 1 });
+      }
+    }
+    if (known.length > best.length) best = known;
+  }
+  return best.length >= 32 ? best : [];
+}
+
+/**
+ * Корреляция Пирсона между отсчётами и ожидаемыми битами: -1..1.
+ *
+ * Доля совпавших бит после порога не годится: сдвиг сетки на пол-модуля
+ * почти не меняет её, и доводка геометрии останавливается не там. Корреляция
+ * к такому сдвигу чувствительна и не зависит от яркости снимка.
+ */
+function correlation(values: ArrayLike<number>, bits: ArrayLike<number>): number {
+  const n = values.length;
+  if (n < 4) return 0;
+  let sumV = 0;
+  let sumB = 0;
+  for (let i = 0; i < n; i += 1) {
+    sumV += values[i];
+    sumB += bits[i];
+  }
+  const meanV = sumV / n;
+  const meanB = sumB / n;
+  let cov = 0;
+  let varV = 0;
+  let varB = 0;
+  for (let i = 0; i < n; i += 1) {
+    const dv = values[i] - meanV;
+    const db = bits[i] - meanB;
+    cov += dv * db;
+    varV += dv * dv;
+    varB += db * db;
+  }
+  if (!varV || !varB) return 0;
+  return cov / Math.sqrt(varV * varB);
+}
+
+/** Прочитанная сетка символа: значения, матрица и качество чтения. */
+export interface GridReading {
+  /** Яркости модулей. */
+  values: Float64Array;
+  /** Матрица 0/1. */
+  matrix: number[][];
+  /** Радиус окна локальных уровней, в модулях. */
+  radius: number;
+  /** Сдвиг сетки по горизонтали, в модулях. */
+  du: number;
+  /** Сдвиг сетки по вертикали, в модулях. */
+  dv: number;
+  /** Доля неверных битов в известной части кода; null — подсказок нет. */
+  errorRate: number | null;
+}
+
+/**
+ * Сдвиг сетки, при котором известная часть кода читается лучше всего.
+ *
+ * Меряем связь отсчётов с ожидаемыми битами (корреляция): она не зависит ни от
+ * яркости снимка, ни от перепада освещения и чувствительна к сдвигу на долю
+ * модуля — в отличие от доли совпавших бит, которая к такому сдвигу почти
+ * нечувствительна.
+ *
+ * Без известной части кода сдвиг не подобрать: возвращается нулевой.
+ */
+export function calibratePhase(
+  frame: Frame,
+  corners: SymbolCorners,
+  size: number,
+  hints?: RecoveryHints,
+): { du: number; dv: number } {
+  const known = knownBits(size, hints);
+  if (!known.length) return { du: 0, dv: 0 };
+  const win = windowRadius(corners, size);
+  const score = (u: number, v: number): number => {
+    const values = new Float64Array(known.length);
+    const expected = new Float64Array(known.length);
+    for (let i = 0; i < known.length; i += 1) {
+      const bit = known[i];
+      const [x, y] = pointAt(
+        corners,
+        (bit.col + 0.5) / size + u / size,
+        (bit.row + 0.5) / size + v / size,
+      );
+      values[i] = sampleAt(frame, x, y, win);
+      // Яркость: чем темнее, тем меньше значение. «Модуль должен быть тёмным» —
+      // это ожидаемое значение 0.
+      expected[i] = 1 - bit.bit;
+    }
+    return correlation(values, expected);
+  };
+  let du = 0;
+  let dv = 0;
+  let best = score(0, 0);
+  for (const step of [0.25, 0.1, 0.05]) {
+    let moved = true;
+    let guard = 0;
+    while (moved && guard < 12) {
+      moved = false;
+      guard += 1;
+      for (const [u, v] of [
+        [step, 0],
+        [-step, 0],
+        [0, step],
+        [0, -step],
+      ]) {
+        const value = score(du + u, dv + v);
+        if (value > best + 1e-9) {
+          best = value;
+          du += u;
+          dv += v;
+          moved = true;
+        }
+      }
+    }
+  }
+  return { du, dv };
+}
+
+/**
+ * Вариант чтения сетки: ширина окна локальных уровней и матрица.
+ *
+ * Окно не должно быть шире размытия снимка: в широком окне соседние модули
+ * попадают в оценку «бумаги» и «чернил», и уровни сближаются. На сильно
+ * размытом фото узкое окно (1–2 модуля) читает символ втрое точнее широкого.
+ */
+export interface RadiusReading {
+  /** Радиус окна локальных уровней, в модулях. */
+  radius: number;
+  /** Матрица 0/1. */
+  matrix: number[][];
+  /** Доля неверных битов в известной части кода; null — подсказок нет. */
+  errorRate: number | null;
+  /** Связь матрицы со структурой символа: -1..1. */
+  structure: number;
+}
+
+/**
+ * Все варианты чтения сетки: по ширине окна локальных уровней.
+ *
+ * Ширина окна — не «лучшая по умолчанию», а гипотеза: на чистом снимке
+ * подходит любая, на размытом — узкая, и заранее неизвестно какой именно
+ * снимок попался. Поэтому варианты перебираются, а решение принимает
+ * Reed-Solomon: он и отличает настоящую сетку от мусора.
+ *
+ * Порядок: сначала по известной части кода (если она есть), иначе — по
+ * связи со структурой символа.
+ */
+export function readingsForValues(
+  values: Float64Array,
+  size: number,
+  hints?: RecoveryHints,
+): RadiusReading[] {
+  const si = bySize(size);
+  const known = knownBits(size, hints);
+  const structure = structureCells(si);
+  const out: RadiusReading[] = [];
+  for (const radius of NORMALIZE_RADII) {
+    const norm = normalizeGrid(values, size, radius);
+    const matrix = matrixFromNorm(norm, size);
+    let errorRate: number | null = null;
+    let score = 0;
+    if (known.length) {
+      let wrong = 0;
+      for (const bit of known) {
+        const got = matrix[bit.row][bit.col] === 1 ? 1 : 0;
+        if (got !== bit.bit) wrong += 1;
+      }
+      errorRate = wrong / known.length;
+      score = -errorRate;
+    } else {
+      const cellValues = new Float64Array(structure.length);
+      const expected = new Float64Array(structure.length);
+      for (let i = 0; i < structure.length; i += 1) {
+        const cell = structure[i];
+        cellValues[i] = norm[cell.row * size + cell.col];
+        expected[i] = cell.dark ? 0 : 1;
+      }
+      score = correlation(cellValues, expected);
+    }
+    out.push({ radius, matrix, errorRate, structure: score });
+  }
+  out.sort((a, b) => {
+    if (a.errorRate !== null && b.errorRate !== null && a.errorRate !== b.errorRate) {
+      return a.errorRate - b.errorRate;
+    }
+    return b.structure - a.structure;
+  });
+  return out;
+}
+
+/**
+ * Матрица символа по снятым значениям: подбирается ширина окна локальных
+ * уровней.
+ *
+ * На снимке с перепадом освещения общее деление на чёрное и белое делит символ
+ * пополам не по модулям. Поэтому уровни бумаги и чернил ищутся локально, окно
+ * берётся узким (не шире размытия снимка).
+ *
+ * Радиус выбирается по известной части кода, а без неё — по структуре символа.
+ * Возвращается также доля неверных битов в известной части: по ней видно,
+ * читаем ли снимок вообще, — это и есть честная диагностика размытия.
+ */
+export function matrixForValues(
+  values: Float64Array,
+  size: number,
+  hints?: RecoveryHints,
+): { matrix: number[][]; radius: number; errorRate: number | null } {
+  const best = readingsForValues(values, size, hints)[0];
+  return {
+    matrix: best?.matrix ?? matrixFromValues(values, size),
+    radius: best?.radius ?? DEFAULT_RADIUS,
+    errorRate: best?.errorRate ?? null,
+  };
+}
+
+/**
+ * Читает сетку символа: сдвиг сетки и ширина окна локальных уровней.
+ *
+ * Сдвиг подбирается по той части кода, которую мы знаем наверняка (см.
+ * calibratePhase), окно — по той же части (см. matrixForValues).
+ */
+export function readGrid(
+  frame: Frame,
+  corners: SymbolCorners,
+  size: number,
+  hints?: RecoveryHints,
+  du = 0,
+  dv = 0,
+): GridReading {
+  const values = sampleGrid(frame, corners, size, du, dv, windowRadius(corners, size));
+  const picked = matrixForValues(values, size, hints);
+  return {
+    values,
+    matrix: picked.matrix,
+    radius: picked.radius,
+    du,
+    dv,
+    errorRate: picked.errorRate,
+  };
 }
 
 /** Снимает матрицу по указанной сетке (для отладки и показа в интерфейсе). */
