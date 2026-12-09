@@ -16,9 +16,12 @@ import {
 import { useCameraScanner, type CameraScanner } from '../hooks/useCameraScanner';
 import { useDeepSearch } from '../hooks/useDeepSearch';
 import { usePairSearch } from '../hooks/usePairSearch';
+import { useRepair } from '../hooks/useRepair';
 import { scaleCorners } from '../lib/dmPairFrames';
+import type { ModuleRef } from '../lib/dmRepair';
 import PairRecovery from './PairRecovery';
 import SymbolCornersPicker from './SymbolCornersPicker';
+import SymbolRepairPicker from './SymbolRepairPicker';
 import type { ReadResult } from 'zxing-wasm/reader';
 
 export interface ScannedCode {
@@ -181,6 +184,13 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
 
   /** Глубокий поиск: перебор сеток в отдельном потоке, с прогрессом. */
   const deep = useDeepSearch();
+  /** Починка символа: отметка повреждённых мест, счёт в отдельном потоке. */
+  const repair = useRepair();
+  /** Открыта ли разметка повреждённых мест. */
+  const [repairTarget, setRepairTarget] = useState<{
+    corners: SymbolCorners;
+    size: number;
+  } | null>(null);
 
   // Найденный глубоким поиском код показываем как обычное восстановление.
   useEffect(() => {
@@ -219,6 +229,38 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       ),
     );
   }, [pair.state.code]);
+
+  // Код, восстановленный починкой, показываем как обычное восстановление.
+  useEffect(() => {
+    const found = repair.state.code;
+    if (!found) return;
+    setRepairTarget(null);
+    onCode(
+      toRecoveredCode(
+        {
+          text: found.text,
+          gs1: found.gs1,
+          mode: found.mode,
+          errors: found.errors,
+          size: found.size,
+          confirmed: found.confirmed,
+        },
+        lastPhotoRef.current ? 'file' : 'camera',
+      ),
+    );
+    setRecoveryNote(
+      `Код восстановлен починкой: исправлено ${found.errors} слов` +
+        (found.confirmed.gtin ? ', GTIN подтверждён.' : '.'),
+    );
+  }, [repair.state.code]);
+
+  // Не сошлось — объясняем, что делать дальше.
+  useEffect(() => {
+    if (repair.state.running) return;
+    const problems = repair.state.problems;
+    if (!problems.length) return;
+    setRecoveryNote(`Починка не сошлась: ${problems[0]}`);
+  }, [repair.state.problems, repair.state.running]);
 
   /** Камера в браузере доступна только в защищённом контексте (https или localhost). */
   const cameraAvailable = window.isSecureContext;
@@ -511,6 +553,47 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     }
   };
 
+  /** Починка: открыть разметку повреждённых мест на снимке. */
+  const openRepair = async () => {
+    const first = lastPhotoRef.current ?? cameraFrame;
+    if (!first) {
+      setRecoveryNote('Нет кадра: загрузите фото кода или включите камеру.');
+      return;
+    }
+    setBusy(true);
+    setRecoveryNote(null);
+    try {
+      const manual = firstCorners();
+      if (manual) {
+        // Размер символа подбираем по структуре: она одинакова для всех размеров.
+        const frame = { data: first.data, width: first.width, height: first.height };
+        const hypotheses = sizeHypotheses(frame, manual, [36, 32, 26, 22, 16], hints());
+        setRepairTarget({ corners: manual, size: hypotheses[0]?.size ?? 36 });
+        return;
+      }
+      const hypotheses = await collectSymbolHypotheses(first, hints());
+      const best = hypotheses[0];
+      if (!best) {
+        setRecoveryNote('Символ не найден — укажите его углы вручную, потом почините.');
+        return;
+      }
+      setRepairTarget({ corners: best.corners, size: best.size });
+    } catch (e) {
+      setRecoveryNote(`Не удалось открыть починку: ${(e as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** Починка: стереть отмеченные слова и достроить код по контрольным словам. */
+  const runRepair = (marks: ModuleRef[]) => {
+    const first = lastPhotoRef.current ?? cameraFrame;
+    if (!first || !repairTarget) return;
+    setRepairTarget(null);
+    setRecoveryNote('Починка идёт в отдельном потоке…');
+    repair.start(first, repairTarget.corners, repairTarget.size, marks, hints());
+  };
+
   /** Начать заново: другой кадр, другой код. */
   const restart = () => {
     setStep('frame');
@@ -524,6 +607,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     setManualFirst(null);
     setManualSecond(null);
     setPickerTarget(null);
+    setRepairTarget(null);
     lastPhotoRef.current = null;
     needsHintsRef.current = false;
   };
@@ -558,6 +642,18 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
             Восстановить по указанным углам
           </button>
         )}
+        <button
+          className="btn"
+          onClick={() => void openRepair()}
+          disabled={busy || !(lastPhotoRef.current ?? cameraFrame)}
+        >
+          Починить вручную
+        </button>
+      </div>
+      <div className="hint" style={{ marginTop: 6 }}>
+        Починка — для снимков, где повреждений больше, чем Reed-Solomon исправляет
+        сам: вы отмечаете на снимке явно неверные модули, приложение стирает эти
+        слова и достраивает код по контрольным словам.
       </div>
       {(manualFirst || manualSecond) && !pickerTarget && (
         <div className="hint" style={{ marginTop: 6 }}>
@@ -587,6 +683,21 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
             setRecoveryNote('Углы на реставрации указаны. Теперь можно прочитать код по ним.');
           }}
         />
+      )}
+      {repairTarget && (lastPhotoRef.current ?? cameraFrame) && (
+        <SymbolRepairPicker
+          frame={lastPhotoRef.current ?? cameraFrame!}
+          corners={repairTarget.corners}
+          size={repairTarget.size}
+          hints={hints()}
+          onCancel={() => setRepairTarget(null)}
+          onDone={runRepair}
+        />
+      )}
+      {repair.state.running && (
+        <div className="notice info" style={{ marginTop: 10 }}>
+          Починка идёт: перебираются положения сетки и наборы стёртых слов.
+        </div>
       )}
     </div>
   );

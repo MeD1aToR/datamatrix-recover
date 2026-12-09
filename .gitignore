@@ -5,6 +5,12 @@ dist-ssr
 *.local
 .tmp-dm
 
+# Тесты лежат вне публичного репозитория: часть проверок нужна только на
+# машине, где есть реальные образцы снимков.
+src/lib/__tests__/
+tools/tmp_*.ts
+tools/tmp_*.py
+
 # wasm копируется скриптом scripts/copy-wasm.mjs при сборке
 public/wasm
 
