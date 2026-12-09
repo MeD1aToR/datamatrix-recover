@@ -33,7 +33,7 @@ import { decodeHighLevel } from './dmDecode';
 import { knownPrefixVariants, type RecoveredCode, type RecoveryHints } from './dmRecover';
 import { base64Codewords } from './dmLayout';
 import { hasSignature } from './gs1Check';
-import { reedSolomonDecode } from './rs';
+import { reedSolomonDecode, reedSolomonDecodeWithErasures } from './rs';
 
 /** Кадр, прочитанный в кодовые слова. */
 export interface PairReading {
@@ -141,6 +141,38 @@ function decodeWords(
   hints?: RecoveryHints,
 ): { text: string; gs1: boolean; errors: number } | null {
   const fixed = reedSolomonDecode([...words], si);
+  if (!fixed) return null;
+  const decoded = decodeHighLevel(fixed.codewords.slice(0, capacity));
+  if (!decoded) return null;
+  if (contentProblems(decoded.text, hints).length) return null;
+  if (!hasSignature(decoded.text)) return null;
+  return { text: decoded.text, gs1: decoded.gs1, errors: fixed.errors };
+}
+
+/**
+ * Стирает спорные слова и достраивает код по контрольным словам.
+ *
+ * Reed-Solomon умеет восстанавливать не только ошибки, но и стирания: слово,
+ * значение которого неизвестно, можно стереть — и оно будет вычислено по
+ * контрольным словам. Стираний допускается до 42 (столько контрольных слов).
+ *
+ * Это сильнее перебора: перебор угадывает верное значение из двух вариантов,
+ * а стирание не гадает вовсе — оно доверяет контрольным словам. Именно это
+ * нужно там, где кадры расходятся и в данных, и в контрольных словах: таких
+ * расхождений может быть больше, чем Reed-Solomon исправляет как ошибки.
+ *
+ * Слова известной части (GTIN, серийный номер) стирать нельзя: их значение
+ * достоверно, и если кадр их исказил, стирание потеряет верное значение.
+ */
+function repairByErasure(
+  words: number[],
+  erased: number[],
+  si: SymbolInfo,
+  capacity: number,
+  hints?: RecoveryHints,
+): { text: string; gs1: boolean; errors: number } | null {
+  if (!erased.length || erased.length > si.errorCodewords) return null;
+  const fixed = reedSolomonDecodeWithErasures(words, si, erased);
   if (!fixed) return null;
   const decoded = decodeHighLevel(fixed.codewords.slice(0, capacity));
   if (!decoded) return null;
@@ -284,17 +316,45 @@ export function recoverFromPair(
     if (found) return answer(found, primary, primary.words);
   }
 
-  // 4. Зона контрольных слов: где кадры расходятся — там кадр повреждён.
+  // 4. Спорные слова: там, где кадры расходятся, значение неизвестно —
+  //    стираем их и достраиваем код по контрольным словам.
+  const diffData: number[] = [];
+  for (let w = 0; w < capacity; w += 1) {
+    if (first.words[w] !== second.words[w]) diffData.push(w);
+  }
+  const diffEcc: number[] = [];
+  for (let i = 0; i < si.errorCodewords; i += 1) {
+    if (first.words[capacity + i] !== second.words[capacity + i]) diffEcc.push(capacity + i);
+  }
+  // Слова известной части не стираем: их значение достоверно, и стирание
+  // потеряло бы верное значение из этикетки.
+  const erasableData = diffData.filter((w) => w >= head.length);
+  const baseWords = [...dataPrimary, ...primary.words.slice(capacity)];
+  const otherWords = [
+    ...(primary === first ? dataB.data : dataA.data),
+    ...other.words.slice(capacity),
+  ];
+  const erasureVariants: { words: number[]; erased: number[] }[] = [
+    { words: baseWords, erased: [...erasableData, ...diffEcc] },
+    { words: baseWords, erased: erasableData },
+    { words: baseWords, erased: diffEcc },
+    { words: otherWords, erased: [...erasableData, ...diffEcc] },
+    { words: otherWords, erased: erasableData },
+    { words: otherWords, erased: diffEcc },
+  ];
+  for (const variant of erasureVariants) {
+    const found = repairByErasure(variant.words, variant.erased, si, capacity, hints);
+    if (found) return answer(found, primary, primary.words);
+  }
+
+  // 5. Зона контрольных слов: где кадры расходятся — там кадр повреждён.
   const eccPrimary = primary.words.slice(capacity);
   const eccOther = other.words.slice(capacity);
   const spots: number[] = [];
   for (let i = 0; i < eccPrimary.length; i += 1) {
     if (eccPrimary[i] !== eccOther[i]) spots.push(i);
   }
-  let dataDiff = 0;
-  for (let w = 0; w < capacity; w += 1) {
-    if (first.words[w] !== second.words[w]) dataDiff += 1;
-  }
+  const dataDiff = diffData.length;
 
   if (spots.length > maxSpots) {
     return {
