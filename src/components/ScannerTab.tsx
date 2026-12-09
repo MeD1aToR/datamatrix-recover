@@ -10,7 +10,7 @@ import {
   recoverDataMatrix,
   type RecoveredResult,
 } from '../lib/scan';
-import { useCameraScanner } from '../hooks/useCameraScanner';
+import { useCameraScanner, type CameraScanner } from '../hooks/useCameraScanner';
 import { useDeepSearch } from '../hooks/useDeepSearch';
 import type { ReadResult } from 'zxing-wasm/reader';
 
@@ -21,8 +21,8 @@ export interface ScannedCode {
   source: 'camera' | 'file' | 'manual';
   /** Код восстановлен исправлением ошибок, а не прочитан как есть. */
   recovered?: boolean;
-  /** Как восстановлено: по стёртым словам, по подсказкам или мягким чтением. */
-  recovery?: 'erasures' | 'hints' | 'structure' | 'soft';
+  /** Как восстановлено: по стёртым словам, по подсказкам, мягким чтением или по двум кадрам. */
+  recovery?: 'erasures' | 'hints' | 'structure' | 'soft' | 'pair';
   /** Подтверждено ли введённым GTIN. */
   gtinConfirmed?: boolean;
 }
@@ -87,9 +87,14 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   /** Текущий рабочий кадр: его сканер обрабатывает прямо сейчас. */
   const [preview, setPreview] = useState<ImageData | null>(null);
   const [previewName, setPreviewName] = useState('');
+  /** Кадр, снятый с камеры: по нему восстанавливаем по подсказкам. */
+  const [cameraFrame, setCameraFrame] = useState<ImageData | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const lastPhotoRef = useRef<ImageData | null>(null);
   const previewRef = useRef<HTMLCanvasElement>(null);
+  const scannerRef = useRef<CameraScanner | null>(null);
+  /** Переход к шагу подсказок делается один раз за попытку. */
+  const needsHintsRef = useRef(false);
 
   /** Рисуем текущий кадр, чтобы было видно, с чем работает сканер. */
   useEffect(() => {
@@ -114,7 +119,35 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     onCode(toCode(result, 'camera'));
   };
 
-  const scanner = useCameraScanner(handleDetected, setHint);
+  /**
+   * Камера нашла символ, но прочитать не смогла: переходим к вводу GTIN и SN.
+   *
+   * Кадр снимается до остановки камеры — по нему потом восстанавливаем код.
+   */
+  const handleNeedsHints = useCallback((text: string) => {
+    if (needsHintsRef.current) return;
+    needsHintsRef.current = true;
+    const frame = scannerRef.current?.capture() ?? null;
+    if (frame) {
+      setCameraFrame(frame);
+      setPreview(frame);
+      setPreviewName('кадр с камеры');
+    }
+    scannerRef.current?.stop();
+    setPhotoNote({
+      text:
+        `${text} Введите GTIN и серийный номер с этикетки — по ним код восстанавливается ` +
+        'точно, вместе с криптографической подписью.',
+      kind: 'warn',
+    });
+    setStep('hints');
+  }, []);
+
+  const scanner = useCameraScanner(handleDetected, setHint, {
+    getHints: hints,
+    onNeedsHints: handleNeedsHints,
+  });
+  scannerRef.current = scanner;
 
   /** Глубокий поиск: перебор сеток в отдельном потоке, с прогрессом. */
   const deep = useDeepSearch();
@@ -160,6 +193,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     setPhotoNote(null);
     setRecoveryNote(null);
     setStep('read');
+    needsHintsRef.current = false;
     try {
       const bitmap = await createImageBitmap(file);
       const scale = Math.min(1, 1400 / Math.max(bitmap.width, bitmap.height));
@@ -258,7 +292,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     setRecoveryNote(null);
     try {
       const fromPhoto = lastPhotoRef.current;
-      const frame = fromPhoto ?? scanner.capture();
+      const frame = fromPhoto ?? cameraFrame ?? scanner.capture();
       if (!frame) {
         setRecoveryNote('Нет кадра: загрузите фото кода или включите камеру.');
         return;
@@ -310,7 +344,9 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     setRecoveryNote(null);
     setPreview(null);
     setPreviewName('');
+    setCameraFrame(null);
     lastPhotoRef.current = null;
+    needsHintsRef.current = false;
   };
 
   return (

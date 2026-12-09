@@ -45,6 +45,14 @@ export interface CameraScannerOptions {
   getHints?: () => RecoveryHints | undefined;
   /** Код восстановлен, хотя обычное чтение не удалось. */
   onRecovered?: (result: RecoveredResult) => void;
+  /**
+   * Код найден, но не прочитан — нужны подсказки.
+   *
+   * Так бывает, когда символ виден, а контрольная сумма не сходится: снимок
+   * размыт или смазан. Дальше идти можно только с GTIN и серийным номером из
+   * этикетки — по ним код восстанавливается точно.
+   */
+  onNeedsHints?: (hint: string) => void;
 }
 
 /**
@@ -153,7 +161,13 @@ export function useCameraScanner(
         }
       }
 
-      if (failure) publishHint(decodeErrorHint(failure));
+      if (failure) {
+        const text = decodeErrorHint(failure);
+        publishHint(text);
+        // Символ виден, но не читается — без GTIN и серийного номера тут
+        // не обойтись, поэтому переходим к вводу подсказок (один раз).
+        if (text && !hints?.gtin) options?.onNeedsHints?.(text);
+      }
       return null;
     },
     [options, publishHint],
