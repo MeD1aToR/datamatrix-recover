@@ -77,7 +77,9 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   const [sn, setSn] = useState('');
   const [step, setStep] = useState<Step>('frame');
   const [busy, setBusy] = useState(false);
-  const [photoError, setPhotoError] = useState<string | null>(null);
+  const [photoNote, setPhotoNote] = useState<{ text: string; kind: 'warn' | 'danger' } | null>(
+    null,
+  );
   const [sharpness, setSharpness] = useState<number | null>(null);
   const [hint, setHint] = useState<string | null>(null);
   const [recoveryNote, setRecoveryNote] = useState<string | null>(null);
@@ -126,10 +128,12 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
 
   const startCamera = () => {
     if (!cameraAvailable) {
-      setPhotoError(
-        'Камера требует защищённого соединения (https). Откройте сайт по https-адресу ' +
+      setPhotoNote({
+        text:
+          'Камера требует защищённого соединения (https). Откройте сайт по https-адресу ' +
           '(например, dm.forquest.ru) или загрузите фото кода.',
-      );
+        kind: 'danger',
+      });
       return;
     }
     void scanner.start();
@@ -138,7 +142,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   /** Шаг 2: чтение кадра как есть. Не прочиталось — идём к вводу GTIN и SN. */
   const handleFile = async (file: File) => {
     setBusy(true);
-    setPhotoError(null);
+    setPhotoNote(null);
     setRecoveryNote(null);
     setStep('read');
     try {
@@ -181,15 +185,24 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         }
       }
 
-      // Не прочиталось: показываем, что делать дальше.
-      setPhotoError(
-        failure
-          ? decodeErrorHint(failure) ?? 'Код на фото не распознан.'
-          : 'Код на фото не распознан. Введите GTIN и серийный номер с этикетки — по ним код восстанавливается точно.',
+      // Не прочиталось: показываем, что делать дальше. Символ на кадре может
+      // быть — тогда это предупреждение («код найден, но не читается»), а не
+      // ошибка «кода нет»: их различать нужно, чтобы не спутать.
+      const hint = failure ? decodeErrorHint(failure) : null;
+      setPhotoNote(
+        hint
+          ? { text: hint, kind: 'warn' }
+          : {
+              text: 'Код на фото не распознан. Введите GTIN и серийный номер с этикетки — по ним код восстанавливается точно.',
+              kind: 'danger',
+            },
       );
       setStep('hints');
     } catch (e) {
-      setPhotoError(`Не удалось обработать фото: ${(e as Error).message}`);
+      setPhotoNote({
+        text: `Не удалось обработать фото: ${(e as Error).message}`,
+        kind: 'danger',
+      });
       setStep('hints');
     } finally {
       setBusy(false);
@@ -261,7 +274,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   /** Начать заново: другой кадр, другой код. */
   const restart = () => {
     setStep('frame');
-    setPhotoError(null);
+    setPhotoNote(null);
     setRecoveryNote(null);
   };
 
@@ -454,7 +467,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           </div>
         )}
         {hint && (
-          <div className="notice info" style={{ marginTop: 12 }}>
+          <div className="notice warn" style={{ marginTop: 12 }}>
             {hint}
           </div>
         )}
@@ -464,9 +477,9 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
             localhost). С телефона по http — загрузите фото или откройте сайт по защищённому адресу.
           </div>
         )}
-        {photoError && (
-          <div className="notice danger" style={{ marginTop: 12 }}>
-            {photoError}
+        {photoNote && (
+          <div className={`notice ${photoNote.kind}`} style={{ marginTop: 12 }}>
+            {photoNote.text}
           </div>
         )}
         {recoveryNote && (
