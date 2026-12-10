@@ -36,16 +36,16 @@ export interface GtinBarcode {
   box: BarcodeBox;
 }
 
-/** Форматы, которые встречаются на этикетке рядом с Data Matrix. */
-const FORMATS: ReadInputBarcodeFormat[] = [
-  'EAN13',
-  'UPCA',
-  'EAN8',
-  'ITF14',
-  'Code128',
-  'DataBarLtd',
-  'DataBarExp',
-];
+/**
+ * Форматы, которые встречаются на этикетке рядом с Data Matrix.
+ *
+ * Список короткий намеренно: декодер перебирает каждый формат, а лишние
+ * форматы (EAN-8, DataBar) на снимке только тратят время и находят мусор.
+ */
+const FORMATS: ReadInputBarcodeFormat[] = ['EAN13', 'UPCA', 'ITF14', 'Code128'];
+
+/** Длинная сторона кадра для чтения штрихкода, px. */
+const MAX_SIDE = 1200;
 
 /**
  * Приводит прочитанные цифры к GTIN-14.
@@ -95,14 +95,32 @@ function boundsOf(position: {
 export async function readGtinBarcode(imageData: ImageData): Promise<GtinBarcode | null> {
   try {
     prepareScanner();
-    const results = await readBarcodes(imageData, {
+    // Кадр заранее уменьшается: декодер перебирает форматы и повороты, и
+    // каждый лишний пиксель снимка платится временем ожидания.
+    const scale = Math.min(1, MAX_SIDE / Math.max(imageData.width, imageData.height));
+    const width = Math.max(1, Math.round(imageData.width * scale));
+    const height = Math.max(1, Math.round(imageData.height * scale));
+    let source = imageData;
+    if (scale < 1) {
+      const full = document.createElement('canvas');
+      full.width = imageData.width;
+      full.height = imageData.height;
+      full.getContext('2d')?.putImageData(imageData, 0, 0);
+      const small = document.createElement('canvas');
+      small.width = width;
+      small.height = height;
+      const ctx = small.getContext('2d', { willReadFrequently: true });
+      ctx?.drawImage(full, 0, 0, width, height);
+      source = ctx?.getImageData(0, 0, width, height) ?? imageData;
+    }
+    const results = await readBarcodes(source, {
       formats: FORMATS,
       binarizer: 'LocalAverage',
-      tryHarder: true,
+      tryHarder: false,
       tryRotate: true,
       tryInvert: true,
       tryDownscale: true,
-      maxNumberOfSymbols: 4,
+      maxNumberOfSymbols: 2,
       textMode: 'Plain',
     });
     for (const result of results) {
@@ -110,11 +128,19 @@ export async function readGtinBarcode(imageData: ImageData): Promise<GtinBarcode
       const gtin14 = toGtin14(result.text ?? '');
       if (!gtin14) continue;
       if (!result.position) continue;
+      // Положение штрихкода декодер отдаёт в координатах уменьшенного кадра,
+      // а рамка рисуется на исходном снимке — пересчитываем по масштабу.
+      const bounds = boundsOf(result.position);
       return {
         value: result.text,
         gtin14,
         format: result.format,
-        box: boundsOf(result.position),
+        box: {
+          x: bounds.x * (imageData.width / width),
+          y: bounds.y * (imageData.height / height),
+          width: bounds.width * (imageData.width / width),
+          height: bounds.height * (imageData.height / height),
+        },
       };
     }
   } catch {

@@ -135,6 +135,24 @@ function toCode(result: ReadResult, source: ScannedCode['source']): ScannedCode 
 }
 
 /**
+ * Понятное объяснение ошибки чтения файла.
+ *
+ * Браузер на битый файл отвечает служебным текстом на английском («The source
+ * image could not be decoded»), и человек не понимает, что с ним не так.
+ * Здесь причина называется своими словами.
+ */
+function readableError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/could not be decoded|decode/i.test(message)) {
+    return 'файл не читается как картинка — возможно, он повреждён или это не изображение.';
+  }
+  if (/memory|allocation/i.test(message)) {
+    return 'файл слишком большой — попробуйте снимок поменьше.';
+  }
+  return message || 'неизвестная ошибка';
+}
+
+/**
  * Предупреждение о серийном номере.
  *
  * Совпадение по похожим символам («l» вместо «1») — это не то же самое, что
@@ -193,6 +211,14 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   const [pickerTarget, setPickerTarget] = useState<'second' | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const pairFileRef = useRef<HTMLInputElement>(null);
+  /**
+   * Отдельный кадр для распознавания текста. Он не участвует в поиске кода:
+   * нужен, чтобы прочитать GTIN и SN крупным планом, когда рабочий кадр для
+   * этого не годится.
+   */
+  const [ocrFrame, setOcrFrame] = useState<ImageData | null>(null);
+  const [ocrFrameName, setOcrFrameName] = useState('');
+  const ocrFileRef = useRef<HTMLInputElement>(null);
   const lastPhotoRef = useRef<ImageData | null>(null);
   const previewRef = useRef<HTMLCanvasElement>(null);
   const pairPreviewRef = useRef<HTMLCanvasElement>(null);
@@ -475,9 +501,37 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     void scanner.start();
   };
 
+  /**
+   * Отдельный кадр для распознавания текста.
+   *
+   * Он не участвует в поиске кода: нужен, чтобы прочитать GTIN и SN крупным
+   * планом, когда рабочий кадр для этого не годится (например, надписи на
+   * этикетке мелкие или сняты сбоку).
+   */
+  const handleOcrFile = async (file: File) => {
+    try {
+      const bitmap = await createImageBitmap(file);
+      const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+      const w = Math.max(1, Math.round(bitmap.width * scale));
+      const h = Math.max(1, Math.round(bitmap.height * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('2D-контекст недоступен');
+      ctx.drawImage(bitmap, 0, 0, w, h);
+      const imageData = ctx.getImageData(0, 0, w, h);
+      bitmap.close?.();
+      setOcrFrame(imageData);
+      setOcrFrameName(file.name);
+      setRecoveryNote('Отдельный кадр для распознавания загружен. Нажмите «Распознать текст».');
+    } catch (error) {
+      setRecoveryNote(`Не удалось прочитать файл: ${readableError(error)}`);
+    }
+  };
+
   /** Шаг 2: чтение кадра как есть. Не прочиталось — идём к вводу GTIN и SN. */
-  const handleFile = async (file: File) => {
-    setReading(true);
+  const handleFile = async (file: File) => {    setReading(true);
     setPhotoNote(null);
     setRecoveryNote(null);
     setStep('read');
@@ -549,7 +603,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       setStep('hints');
     } catch (e) {
       setPhotoNote({
-        text: `Не удалось обработать фото: ${(e as Error).message}`,
+        text: `Не удалось обработать фото: ${readableError(e)}`,
         kind: 'danger',
       });
       setStep('hints');
@@ -677,7 +731,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         'Второй кадр загружен. Нажмите «Восстановить по двум кадрам» — перебор идёт в отдельном потоке.',
       );
     } catch (e) {
-      setRecoveryNote(`Не удалось загрузить второй кадр: ${(e as Error).message}`);
+      setRecoveryNote(`Не удалось загрузить второй кадр: ${readableError(e)}`);
     } finally {
       setReading(false);
     }
@@ -1025,6 +1079,8 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     setRepairMarks([]);
     repairKeyRef.current = '';
     lastPhotoRef.current = null;
+    setOcrFrame(null);
+    setOcrFrameName('');
     needsHintsRef.current = false;
     deepHandledRef.current = false;
     deepCornersRef.current = null;
@@ -1226,10 +1282,58 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     </div>
   );
 
+  /**
+   * Карточка распознавания текста.
+   *
+   * Живёт отдельно от шагов: прочитать GTIN и серийный номер нужно и до
+   * сканирования, и после. Отдельный кадр для распознавания не влияет на
+   * поиск кода — это разные вещи, и человек может снимать надписи крупно,
+   * не теряя кадр, на котором ищется символ.
+   */
+  const ocrBlock = (
+    <div className="card">
+      <h2>Распознать GTIN и серийный номер</h2>
+      <OcrPanel
+        frame={ocrFrame ?? lastPhotoRef.current ?? cameraFrame}
+        separate={!!ocrFrame}
+        separateName={ocrFrameName}
+        onPickSeparate={() => ocrFileRef.current?.click()}
+        onCameraFrame={() => {
+          const frame = cameraFrame ?? scanner.capture();
+          if (!frame) {
+            setRecoveryNote('Нет кадра с камеры: включите камеру или загрузите фото.');
+            return;
+          }
+          setOcrFrame(frame);
+          setOcrFrameName('кадр с камеры');
+        }}
+        onClearSeparate={() => {
+          setOcrFrame(null);
+          setOcrFrameName('');
+        }}
+        onPick={pickOcr}
+        onResult={onOcrResult}
+        knownGtin={gtin}
+      />
+      {/* Отдельный кадр для распознавания: выбор файла живёт здесь же, чтобы
+          кнопка работала на любом шаге, а не только после неудачного скана. */}
+      <input
+        ref={ocrFileRef}
+        className="file-input"
+        type="file"
+        accept="image/*"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handleOcrFile(file);
+          e.target.value = '';
+        }}
+      />
+    </div>
+  );
+
   /** Поля GTIN и SN: нужны и на шаге подсказок, и на шаге ручных углов. */
   const hintsFields = (
     <>
-      <OcrPanel frame={lastPhotoRef.current ?? cameraFrame} onPick={pickOcr} onResult={onOcrResult} />
       <div className="field-grid" style={{ marginTop: 12 }}>
         <label className="field">
           <span>GTIN</span>
@@ -1264,9 +1368,9 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       </p>
       <p className="hint" style={{ marginTop: 6 }}>
         GTIN не обязательно искать глазами: если на этикетке есть штрихкод, приложение прочитает
-        его по кнопке «Распознать текст» — цифры в штрихкоде не путаются с буквами, а
-        контрольную цифру проверяет декодер. Напечатанное рядом число должно совпасть со
-        штрихкодом — если не совпало, приложение об этом скажет.
+        его в карточке распознавания — цифры в штрихкоде не путаются с буквами, а контрольную
+        цифру проверяет декодер. Напечатанное рядом число должно совпасть со штрихкодом — если не
+        совпало, приложение об этом скажет.
       </p>
     </>
   );
@@ -1546,6 +1650,8 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           </div>
         )}
       </div>
+
+      {ocrBlock}
 
       <div className="card">
         <h2>Ввести код вручную</h2>

@@ -36,6 +36,21 @@ export interface OcrLine {
   box: OcrBox;
   /** Уверенность распознавания, 0..1. */
   confidence?: number;
+  /**
+   * Другие варианты прочтения той же строки.
+   *
+   * Появляются, когда строку читали несколько раз: мелкий точечный шрифт
+   * читается неоднозначно, и человек должен видеть, из чего выбирать.
+   */
+  alternatives?: string[];
+  /**
+   * Прочтение, собранное по отдельным знакам.
+   *
+   * Знаки строки разложены на куски, и количество знаков известно точно:
+   * разбор строки целиком может склеить два знака в один или разбить одно на
+   * два, а по кускам этого не происходит.
+   */
+  precise?: string;
 }
 
 /** Найденное поле: GTIN или серийный номер. */
@@ -76,6 +91,12 @@ const SOFT_SEPARATOR = /[\s\-–—.\/]/;
 
 /** Пометки, по которым на этикетке находят серийный номер. */
 const SN_MARKERS = ['sn', 's/n', 'serial', 'серийн', 'серийный', 'номер'];
+
+/** Минимальная длина серийного номера: короче — это обрывок, а не номер. */
+const MIN_SN_LENGTH = 5;
+
+/** Похоже на дату: «12/2028», «12.2027» — это срок годности, а не номер. */
+const DATE_LIKE = /\d{1,2}[./-]\d{2,4}/;
 
 /**
  * Кандидат в GTIN: строка из цифр и похожих букв.
@@ -205,29 +226,47 @@ function gtinFromLine(
   return null;
 }
 
-/** Значение серийного номера из строки: строка целиком или часть после пометки. */
+/**
+ * Значение серийного номера из строки: строка целиком или часть после пометки.
+ *
+ * Короткие обрывки вроде «tat» серийным номером не бывают: столько символов
+ * в номере маркировки не встречается, и такая строка — это мусор от
+ * распознавания. Даты («12/2028») тоже отбрасываются — это срок годности,
+ * а не номер.
+ */
 function snFromLine(text: string): { value: string; source: string } | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
+  // 1. Значение после пометки: «SN 000006JLIGQDQ».
   for (const marker of SN_MARKERS) {
     const at = lower.indexOf(marker);
     if (at < 0) continue;
     const rest = trimmed.slice(at + marker.length).replace(/^[\s:=\-–—.]+/, '').trim();
     if (!rest) continue;
     const value = rest.split(/\s+/)[0];
-    if (value.length >= 3) return { value, source: trimmed };
+    if (value.length >= MIN_SN_LENGTH && !DATE_LIKE.test(value)) return { value, source: trimmed };
   }
-  // Номер может быть разбит пробелом («5DSb8sq; kC7;s»): если строка без
-  // пробелов состоит из допустимых символов, берём её целиком — так номер
-  // не потеряет половину.
+  // 2. Слово с цифрами: в строке «SH 000006JL16ARE» номер — второе слово,
+  //    а не всё слово склеенное.
+  for (const word of trimmed.split(/\s+/)) {
+    if (word.length >= MIN_SN_LENGTH && /\d/.test(word) && !DATE_LIKE.test(word)) {
+      return { value: word, source: trimmed };
+    }
+  }
+  // 3. Номер может быть разбит пробелом («5DSb8sq; kC7;s»): если строка без
+  //    пробелов состоит из допустимых символов, берём её целиком — так номер
+  //    не потеряет половину.
   const joined = trimmed.replace(/\s+/g, '');
-  if (joined.length >= 4 && joined.length <= 24 && [...joined].every((c) => isSnChar(c))) {
+  if (
+    joined.length >= MIN_SN_LENGTH &&
+    joined.length <= 24 &&
+    [...joined].every((c) => isSnChar(c)) &&
+    !DATE_LIKE.test(joined)
+  ) {
     return { value: joined, source: trimmed };
   }
-  const value = trimmed.split(/\s+/).find((part) => part.length >= 3);
-  if (!value) return null;
-  return { value, source: trimmed };
+  return null;
 }
 
 /** Допустим ли символ в серийном номере. */
@@ -243,32 +282,57 @@ function verticalGap(a: OcrLine, b: OcrLine): number {
 }
 
 /**
+ * Все прочтения строки: основное и варианты.
+ *
+ * Строку могли прочитать несколько раз — мелкий точечный шрифт читается
+ * неоднозначно. Правильное значение может быть в любом из прочтений, поэтому
+ * разбор смотрит их все.
+ */
+function readingsOf(line: OcrLine): string[] {
+  const out = [line.text, ...(line.alternatives ?? [])];
+  if (line.precise) out.push(line.precise);
+  return out.filter((value) => value.trim().length > 0);
+}
+
+/**
  * Разбирает распознанные строки: ищет GTIN и серийный номер.
  *
  * Пустые строки и строки короче трёх символов пропускаются: они ничего не
  * дают и только мешают в списке.
+ *
+ * Номера строк в ответе — индексы в исходном массиве: по ним приложение
+ * показывает рамку именно на той надписи, из которой взято значение.
  */
 export function analyzeOcr(lines: OcrLine[], barcode: GtinBarcode | null = null): OcrAnalysis {
-  const usable = lines.filter((line) => line.text.trim().length >= 3);
+  const usable: { line: OcrLine; index: number }[] = [];
+  lines.forEach((line, index) => {
+    if (line.text.trim().length >= 3) usable.push({ line, index });
+  });
   const others: OcrLine[] = [];
 
   // 1. GTIN: строка с цифрами, у которой сошлась контрольная цифра.
+  //
+  // Строка могла быть прочитана несколько раз (мелкий шрифт читается
+  // неоднозначно), поэтому проверяются все прочтения строки, а не только
+  // основное: правильный GTIN может оказаться во втором варианте.
   let textGtin: OcrField | null = null;
   let gtinLine = -1;
-  for (let i = 0; i < usable.length; i += 1) {
-    const found = gtinFromLine(usable[i].text);
-    if (!found) continue;
-    const confidence = Math.min(found.confidence, usable[i].confidence ?? 1);
-    if (!textGtin || confidence > textGtin.confidence) {
-      textGtin = {
-        kind: 'gtin',
-        value: found.value,
-        line: i,
-        warnings: found.warnings,
-        confidence,
-        source: usable[i].text.trim(),
-      };
-      gtinLine = i;
+  for (const item of usable) {
+    for (const reading of readingsOf(item.line)) {
+      const found = gtinFromLine(reading);
+      if (!found) continue;
+      const confidence = Math.min(found.confidence, item.line.confidence ?? 1);
+      if (!textGtin || confidence > textGtin.confidence) {
+        textGtin = {
+          kind: 'gtin',
+          value: found.value,
+          line: item.index,
+          warnings: found.warnings,
+          confidence,
+          source: reading.trim(),
+        };
+        gtinLine = item.index;
+      }
     }
   }
 
@@ -296,46 +360,56 @@ export function analyzeOcr(lines: OcrLine[], barcode: GtinBarcode | null = null)
 
   // 2. Серийный номер: строки рядом с GTIN или с пометкой «SN».
   const candidates: { field: OcrField; score: number }[] = [];
-  for (let i = 0; i < usable.length; i += 1) {
-    if (i === gtinLine) continue;
-    const found = snFromLine(usable[i].text);
-    if (!found) continue;
-    const value = found.value;
-    if (![...value].every((char) => isSnChar(char))) continue;
-    if (gtin && value === gtin.value) continue;
-    const warnings: string[] = [];
-    const ambiguous = ambiguousLetters(value);
-    if (ambiguous.length) {
-      warnings.push(`Неоднозначные символы: ${ambiguous.join(', ')} — сверьте с этикеткой`);
+  for (const item of usable) {
+    if (item.index === gtinLine) continue;
+    // Пометка «SN» — признак строки, а не отдельного прочтения: строка могла
+    // быть прочитана и без пометки (номер отдельно от подписи).
+    const readings = readingsOf(item.line);
+    const marked = readings.some((reading) =>
+      SN_MARKERS.some((marker) => reading.toLowerCase().includes(marker)),
+    );
+    for (const reading of readings) {
+      const found = snFromLine(reading);
+      if (!found) continue;
+      const value = found.value;
+      if (![...value].every((char) => isSnChar(char))) continue;
+      if (gtin && value === gtin.value) continue;
+      const warnings: string[] = [];
+      const ambiguous = ambiguousLetters(value);
+      if (ambiguous.length) {
+        warnings.push(`Неоднозначные символы: ${ambiguous.join(', ')} — сверьте с этикеткой`);
+      }
+      let score = 0;
+      if (marked) score += 100;
+      if (gtinLine >= 0) {
+        const gap = verticalGap(item.line, usable.find((u) => u.index === gtinLine)!.line);
+        score += Math.max(0, 60 - gap / 4);
+        if (item.line.box.y > usable.find((u) => u.index === gtinLine)!.line.box.y) score += 20;
+      }
+      if (value.length >= 6 && value.length <= 14) score += 15;
+      // Серийный номер — обычно смесь букв и цифр. Слово без цифр («МАЙОЛИ»)
+      // серийным номером не бывает, а вот «3 760001 043051» — это неудачно
+      // распознанный GTIN, и в серийный номер он тоже не годится.
+      if (/[0-9]/.test(value) && /[A-Za-z]/.test(value)) score += 10;
+      else if (!/[0-9]/.test(value)) score -= 15;
+      if (/^\d{13,15}$/.test(value)) score -= 25;
+      // Строчные буквы — признак грубого прочтения: в маркировке их нет, и
+      // такое прочтение вернее считать менее точным.
+      if (/[a-z]/.test(value)) score -= 3;
+      // Значение собрано из нескольких слов — берём с меньшей уверенностью.
+      if (found.source !== value) score -= 10;
+      candidates.push({
+        field: {
+          kind: 'sn',
+          value,
+          line: item.index,
+          warnings,
+          confidence: Math.min(item.line.confidence ?? 0.8, score > 80 ? 0.9 : 0.6),
+          source: found.source,
+        },
+        score,
+      });
     }
-    let score = 0;
-    const lower = usable[i].text.toLowerCase();
-    if (SN_MARKERS.some((marker) => lower.includes(marker))) score += 100;
-    if (gtinLine >= 0) {
-      const gap = verticalGap(usable[i], usable[gtinLine]);
-      score += Math.max(0, 60 - gap / 4);
-      if (usable[i].box.y > usable[gtinLine].box.y) score += 20;
-    }
-    if (value.length >= 6 && value.length <= 14) score += 15;
-    // Серийный номер — обычно смесь букв и цифр. Слово без цифр («МАЙОЛИ»)
-    // серийным номером не бывает, а вот «3 760001 043051» — это неудачно
-    // распознанный GTIN, и в серийный номер он тоже не годится.
-    if (/[0-9]/.test(value) && /[A-Za-z]/.test(value)) score += 10;
-    else if (!/[0-9]/.test(value)) score -= 15;
-    if (/^\d{13,15}$/.test(value)) score -= 25;
-    // Значение собрано из нескольких слов — берём с меньшей уверенностью.
-    if (found.source !== value) score -= 10;
-    candidates.push({
-      field: {
-        kind: 'sn',
-        value,
-        line: i,
-        warnings,
-        confidence: Math.min(usable[i].confidence ?? 0.8, score > 80 ? 0.9 : 0.6),
-        source: found.source,
-      },
-      score,
-    });
   }
   candidates.sort((a, b) => b.score - a.score);
   const sn = candidates.length ? candidates[0].field : null;
@@ -344,8 +418,8 @@ export function analyzeOcr(lines: OcrLine[], barcode: GtinBarcode | null = null)
   const used = new Set<number>();
   if (gtin) used.add(gtin.line);
   if (sn) used.add(sn.line);
-  for (let i = 0; i < usable.length; i += 1) {
-    if (!used.has(i)) others.push(usable[i]);
+  for (const item of usable) {
+    if (!used.has(item.index)) others.push(item.line);
   }
 
   return { gtin, sn, others };
