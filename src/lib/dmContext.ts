@@ -203,7 +203,7 @@ export function recoverByContext(
         if (!fixed) continue;
         const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
         if (!decoded) continue;
-        const found = contentProblems(decoded.text, hints);
+        const found = contentProblems(decoded.text, hints, si.dataCapacity);
         if (found.length) {
           // Подпись не восстановилась — код не выдаём, перебор продолжаем.
           if (!problems.length) problems.push(...contentFailure(decoded.text, hints, found));
@@ -314,7 +314,7 @@ function tryDecode(
   if (!fixed) return null;
   const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
   if (!decoded) return null;
-  if (contentProblems(decoded.text, hints).length) return null;
+  if (contentProblems(decoded.text, hints, si.dataCapacity).length) return null;
   return {
     text: decoded.text,
     gs1: decoded.gs1,

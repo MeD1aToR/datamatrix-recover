@@ -27,6 +27,20 @@ export const SIGNATURE_CHARS = 44;
 export const SHORT_SIGNATURE_MIN = 3;
 export const SHORT_SIGNATURE_MAX = 8;
 
+/**
+ * Ёмкость символа, начиная с которой подпись обязана быть полной.
+ *
+ * Укороченная подпись (93) — это коды БАД: символ там 22×22, и полная
+ * подпись в него просто не помещается. В символе покрупнее (32×32 у
+ * лекарств, 36×36 у МДЛП) подпись всегда полная — 32 байта. Укороченная
+ * подпись в таком символе означает одно: хвост прочитан неверно.
+ *
+ * Порог — ёмкость символа 32×32 (62 кодовых слова). Символы 24×24 и
+ * 26×26 (36 и 44 слова) ещё могут быть БАД-кодами, поэтому там укороченная
+ * подпись допустима.
+ */
+export const FULL_SIGNATURE_MIN_CAPACITY = 62;
+
 export interface ContentCheck {
   /** Структура сходится — содержимое можно считать достоверным. */
   ok: boolean;
@@ -43,6 +57,13 @@ export interface ContentExpectations {
   dateMade?: string;
   /** Годен до с этикетки: «07-2028». */
   dateExp?: string;
+  /**
+   * Ёмкость символа в кодовых словах данных.
+   *
+   * По ней видно, какая подпись возможна: в символе 36×36 подпись полная,
+   * а укороченная (93) — только в маленьком символе БАД.
+   */
+  capacity?: number;
 }
 
 /**
@@ -116,8 +137,14 @@ function looksBase64(value: string): boolean {
  * (91)/(92) в нём несколько байт подписи. «Честный знак» такие коды принимает,
  * поэтому короткий (93) ошибкой не считаем — мусорный хвост отсеивается
  * отсутствием самой группы.
+ *
+ * Но короткая подпись возможна только в маленьком символе: в 32×32 и
+ * 36×36 подпись всегда полная. Там короткий (93) — верный признак того, что
+ * хвост прочитан неверно, и такой код показывать нельзя.
+ *
+ * `capacity` — ёмкость символа в кодовых словах данных (если известна).
  */
-export function signatureProblem(ai: string, value: string): string | null {
+export function signatureProblem(ai: string, value: string, capacity?: number): string | null {
   if (!looksBase64(value)) {
     return (
       `AI (${ai}): подпись должна быть записана текстом Base64 — ` +
@@ -134,6 +161,12 @@ export function signatureProblem(ai: string, value: string): string | null {
     length >= SHORT_SIGNATURE_MIN &&
     length <= SHORT_SIGNATURE_MAX
   ) {
+    if (capacity !== undefined && capacity >= FULL_SIGNATURE_MIN_CAPACITY) {
+      return (
+        `AI (93): укороченная подпись (${length} байт) в символе на ${capacity} ` +
+        'кодовых слов невозможна — там подпись полная (32 байта), хвост прочитан неверно.'
+      );
+    }
     return null;
   }
   if (ai === '93') {
@@ -192,7 +225,7 @@ export function checkContent(text: string, expected: ContentExpectations = {}): 
     problems.push('Нет группы (92) или (93) — криптографическая подпись не найдена.');
   } else {
     for (const signature of signatures) {
-      const problem = signatureProblem(signature.ai, signature.value);
+      const problem = signatureProblem(signature.ai, signature.value, expected.capacity);
       if (problem) problems.push(problem);
     }
   }

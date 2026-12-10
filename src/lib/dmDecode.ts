@@ -16,6 +16,15 @@ export interface DecodedData {
   text: string;
   /** FNC1 в первой позиции — режим GS1. */
   gs1: boolean;
+  /**
+   * Сколько кодовых слов заняло содержимое (без заполнения символа).
+   *
+   * По этому числу известно, где начинается заполнение: дальше по ISO 16022
+   * идёт PAD и псевдослучайная последовательность, а она детерминирована.
+   * По этому же числу видно, что содержимое короче символа — а значит, хвост
+   * настоящий, а не мусор.
+   */
+  words: number;
 }
 
 /** Элемент кода (AI) с его положением в кодовых словах. */
@@ -70,10 +79,10 @@ function decodeAscii(st: State, words: number[]): number | null {
   let upperShift = false;
   while (st.pos < words.length) {
     const cw = words[st.pos];
+    // Слово заполнения в содержимое не входит: на нём данные кончаются.
+    if (cw === PAD) return null;
     const word = st.pos;
     st.pos += 1;
-
-    if (cw === PAD) return null; // конец данных
 
     if (cw >= 1 && cw <= 128) {
       let value = cw;
@@ -175,6 +184,7 @@ function decodeC40Like(st: State, words: number[], textMode: boolean): number | 
   let count = 0;
   while (st.pos < words.length) {
     const cw = words[st.pos];
+    if (cw === PAD) return null; // конец данных
     st.pos += 1;
     if (cw === 254) return 0; // unlatch -> обратно в ASCII
     bits = (bits << 8) | cw;
@@ -234,7 +244,7 @@ export function decodeHighLevel(codewords: number[]): DecodedData | null {
   }
 
   if (!st.out) return null;
-  return { text: st.out, gs1: st.gs1 };
+  return { text: st.out, gs1: st.gs1, words: st.pos };
 }
 
 /** Длина AI по таблице GS1 (для фиксированных полей). */
@@ -291,5 +301,5 @@ export function decodeHighLevelDetailed(codewords: number[]): DecodedDetailed | 
     i = end;
   }
 
-  return { text: st.out, gs1: st.gs1, items, dataWords: st.pos };
+  return { text: st.out, gs1: st.gs1, words: st.pos, items, dataWords: st.pos };
 }

@@ -145,7 +145,7 @@ function decodeWords(
   if (!fixed) return null;
   const decoded = decodeHighLevel(fixed.codewords.slice(0, capacity));
   if (!decoded) return null;
-  if (contentProblems(decoded.text, hints).length) return null;
+  if (contentProblems(decoded.text, hints, si.dataCapacity).length) return null;
   if (!hasSignature(decoded.text)) return null;
   return { text: decoded.text, gs1: decoded.gs1, errors: fixed.errors };
 }
@@ -177,7 +177,7 @@ function repairByErasure(
   if (!fixed) return null;
   const decoded = decodeHighLevel(fixed.codewords.slice(0, capacity));
   if (!decoded) return null;
-  if (contentProblems(decoded.text, hints).length) return null;
+  if (contentProblems(decoded.text, hints, si.dataCapacity).length) return null;
   if (!hasSignature(decoded.text)) return null;
   return { text: decoded.text, gs1: decoded.gs1, errors: fixed.errors };
 }
@@ -392,7 +392,7 @@ export function recoverFromPair(
     }
     const decoded = decodeHighLevel(fixed.codewords.slice(0, capacity));
     if (!decoded) continue;
-    if (contentProblems(decoded.text, hints).length) continue;
+    if (contentProblems(decoded.text, hints, si.dataCapacity).length) continue;
     if (!hasSignature(decoded.text)) continue;
     return answer(
       { text: decoded.text, gs1: decoded.gs1, errors: fixed.errors },

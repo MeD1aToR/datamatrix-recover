@@ -23,7 +23,7 @@ import {
   wordModulesOf,
   type SymbolInfo,
 } from './dm';
-import { contentFailure, contentProblems } from './dmContent';
+import { contentFailure, contentProblems, paddingProblem } from './dmContent';
 import { recoverByContext } from './dmContext';
 import { decodeHighLevel } from './dmDecode';
 import { matrixFromNorm, DEFAULT_RADIUS, NORMALIZE_RADII, normalizeGrid } from './dmLocal';
@@ -723,7 +723,7 @@ export function readableSizes(
     if (!fixed) continue;
     const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
     if (!decoded) continue;
-    if (contentProblems(decoded.text, hints).length) continue;
+    if (contentProblems(decoded.text, hints, si.dataCapacity).length) continue;
     out.push(size);
   }
   return out;
@@ -794,17 +794,24 @@ export function readMatrix(
 }
 
 /** Матрица -> текст: кодовые слова, исправление ошибок, разбор данных. */
-function decodeMatrix(
+export function decodeMatrix(
   matrix: number[][],
   size: number,
-): { text: string; gs1: boolean; errors: number } | null {
+): { text: string; gs1: boolean; errors: number; words: number; data: number[] } | null {
   const si = bySize(size);
   const codewords = codewordsFromBitMatrix(matrix, si);
   const fixed = reedSolomonDecode(codewords, si);
   if (!fixed) return null;
-  const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
+  const data = fixed.codewords.slice(0, si.dataCapacity);
+  const decoded = decodeHighLevel(data);
   if (!decoded) return null;
-  return { text: decoded.text, gs1: decoded.gs1, errors: fixed.errors };
+  return {
+    text: decoded.text,
+    gs1: decoded.gs1,
+    errors: fixed.errors,
+    words: decoded.words,
+    data,
+  };
 }
 
 /**
@@ -1107,7 +1114,7 @@ function recoverByStructureVariant(
     if (!decoded) continue;
     // Известная часть должна стоять в тексте — иначе это не наш вариант.
     if (!containsSimilar(decoded.text, variant.text)) continue;
-    const found = contentProblems(decoded.text, hints);
+    const found = contentProblems(decoded.text, hints, si.dataCapacity);
     if (found.length) {
       // Подпись не восстановилась — код не выдаём, но продолжаем перебор:
       // на другой длине хвоста решение может сойтись полностью.
@@ -1222,7 +1229,7 @@ function recoverByLayout(
         if (!fixed) continue;
         const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
         if (!decoded) continue;
-        const found = contentProblems(decoded.text, hints);
+        const found = contentProblems(decoded.text, hints, si.dataCapacity);
         if (found.length) {
           // Подпись не восстановилась — код не выдаём, перебор продолжаем.
           if (!problems.length) problems.push(...contentFailure(decoded.text, hints, found));
@@ -1311,7 +1318,7 @@ function recoverBySoft(
     for (const candidate of candidates) {
       const decoded = decodeHighLevel(candidate.data);
       if (!decoded) continue;
-      const found = contentProblems(decoded.text, hints);
+      const found = contentProblems(decoded.text, hints, si.dataCapacity);
       if (found.length) {
         if (!problems.length) problems.push(...contentFailure(decoded.text, hints, found));
         continue;
@@ -1353,9 +1360,25 @@ export function readMatrixWithHints(
   if (stage === 'plain') {
     const plain = decodeMatrix(matrix, size);
     if (!plain) return { code: null, problems };
+    // Содержимое проверяется по общим правилам: код маркировки без подписи
+    // и с неверной длиной хвоста — не код.
+    const found = contentProblems(plain.text, hints, si.dataCapacity);
+    if (found.length) {
+      problems.push(...contentFailure(plain.text, hints, found));
+      return { code: null, problems };
+    }
+    // Заполнение символа детерминировано: мусорный хвост, который занимает
+    // меньше места, чем символ, такой последовательности не достаётся.
+    const issue = paddingProblem(plain.words, plain.data, si.dataCapacity);
+    if (issue) {
+      problems.push(issue);
+      return { code: null, problems };
+    }
     return {
       code: {
-        ...plain,
+        text: plain.text,
+        gs1: plain.gs1,
+        errors: plain.errors,
         size,
         mode: 'decoded',
         confirmed: checkHints(plain.text, hints),
@@ -1402,11 +1425,19 @@ export function readMatrixWithHints(
         for (const erased of tries) {
           const fixed = reedSolomonDecodeWithErasures(patched, si, erased, known);
           if (!fixed) continue;
-          const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
+          const data = fixed.codewords.slice(0, si.dataCapacity);
+          const decoded = decodeHighLevel(data);
           if (!decoded) continue;
-          const found = contentProblems(decoded.text, hints);
+          const found = contentProblems(decoded.text, hints, si.dataCapacity);
           if (found.length) {
             if (!problems.length) problems.push(...contentFailure(decoded.text, hints, found));
+            continue;
+          }
+          // Заполнение символа детерминировано: если хвост короче, чем должен
+          // быть, — это не код маркировки, а мусорное решение.
+          const issue = paddingProblem(decoded.words, data, si.dataCapacity);
+          if (issue) {
+            if (!problems.length) problems.push(issue);
             continue;
           }
           return {
@@ -1430,11 +1461,18 @@ export function readMatrixWithHints(
   for (const count of [4, 8, 12, 16, 20, 24, 28, 32, 36, 40]) {
     const fixed = reedSolomonDecodeWithErasures(codewords, si, suspects.slice(0, count));
     if (!fixed) continue;
-    const decoded = decodeHighLevel(fixed.codewords.slice(0, si.dataCapacity));
+    const data = fixed.codewords.slice(0, si.dataCapacity);
+    const decoded = decodeHighLevel(data);
     if (!decoded) continue;
-    const found = contentProblems(decoded.text, hints);
+    const found = contentProblems(decoded.text, hints, si.dataCapacity);
     if (found.length) {
       if (!problems.length) problems.push(...contentFailure(decoded.text, hints, found));
+      continue;
+    }
+    // Заполнение символа детерминировано: мусорный хвост сразу виден.
+    const issue = paddingProblem(decoded.words, data, si.dataCapacity);
+    if (issue) {
+      if (!problems.length) problems.push(issue);
       continue;
     }
     return {

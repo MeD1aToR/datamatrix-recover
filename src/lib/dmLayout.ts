@@ -112,7 +112,46 @@ export function base64Codewords(): Set<number> {
   return out;
 }
 
-/** Кандидат на начало заполнения символа. */
+/**
+ * Кодовое слово заполнения символа на позиции `index` (0-based).
+ *
+ * ISO 16022: первое свободное слово — PAD (129), дальше псевдослучайная
+ * последовательность 253. Значение зависит от позиции, поэтому заполнение
+ * известно заранее — до того, как символ прочитан.
+ */
+export function paddingWord(index: number): number {
+  const pseudoRandom = ((149 * (index + 1)) % 253) + 1;
+  const temp = PAD + pseudoRandom;
+  return temp <= 254 ? temp : temp - 254;
+}
+
+/**
+ * Сходится ли заполнение символа с ISO 16022.
+ *
+ * Заполнение детерминировано: сразу после содержимого идёт PAD, дальше
+ * псевдослучайная последовательность. Настоящий код проверяется этим точно,
+ * а мусорное решение — нет: Reed-Solomon «чинит» размытый символ до
+ * правдоподобного текста, но текст занимает меньше места, чем символ, и
+ * вместо заполнения там оказываются случайные числа.
+ *
+ * Отсюда же видна длина крипто-хвоста: он обязан дотягивать содержимое до
+ * начала заполнения, иначе символ меньше нужного.
+ *
+ * `words` — сколько кодовых слов заняло содержимое.
+ */
+export function paddingFits(data: number[], words: number, capacity: number): boolean {
+  if (words < 0 || words > capacity) return false;
+  // Содержимое заняло символ целиком — заполнять нечего.
+  if (words === capacity) return true;
+  if (data[words] !== PAD) return false;
+  for (let i = words + 1; i < capacity; i += 1) {
+    if (data[i] !== paddingWord(i)) return false;
+  }
+  return true;
+}
+
+/**
+ * Кандидат на начало заполнения символа. */
 export interface PaddingCandidate {
   /** Индекс первого слова заполнения. */
   start: number;

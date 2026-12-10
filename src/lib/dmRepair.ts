@@ -498,7 +498,7 @@ export function repairSymbol(
         if (!fixed) continue;
         const decoded = decodeHighLevel(fixed.codewords.slice(0, capacity));
         if (!decoded) continue;
-        const found = contentProblems(decoded.text, hints);
+        const found = contentProblems(decoded.text, hints, si.dataCapacity);
         if (found.length) {
           if (!problems.length) problems.push(...found);
           continue;

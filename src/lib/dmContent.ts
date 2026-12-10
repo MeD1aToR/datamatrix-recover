@@ -7,6 +7,7 @@
  */
 
 import { checkContent, hasSignature } from './gs1Check';
+import { paddingFits } from './dmLayout';
 import { containsSimilar } from './ocrSimilar';
 import type { RecoveryHints } from './dmRecover';
 
@@ -24,8 +25,16 @@ export function looksValid(text: string): boolean {
 /**
  * Проблемы содержимого восстановленного кода (пусто — всё сходится).
  * Используется и для отчёта пользователю: почему код не принят.
+ *
+ * `capacity` — ёмкость символа в кодовых словах данных. По ней видно,
+ * какая подпись возможна: в символе 36×36 подпись полная, а укороченная
+ * (93) — только в маленьком символе БАД.
  */
-export function contentProblems(text: string, hints?: RecoveryHints): string[] {
+export function contentProblems(
+  text: string,
+  hints?: RecoveryHints,
+  capacity?: number,
+): string[] {
   if (!looksValid(text) || text.length < 4) {
     return ['Содержимое кода нечитаемо: есть непечатные символы.'];
   }
@@ -34,7 +43,34 @@ export function contentProblems(text: string, hints?: RecoveryHints): string[] {
     sn: hints?.sn,
     dateMade: hints?.dateMade,
     dateExp: hints?.dateExp,
+    capacity,
   }).problems;
+}
+
+/**
+ * Проблема с заполнением символа — null, если заполнение сходится.
+ *
+ * Заполнение символа детерминировано (ISO 16022), поэтому оно служит
+ * независимой проверкой содержимого: мусорный хвост, который занимает
+ * меньше места, чем символ, такой последовательности не достаётся.
+ *
+ * Отсюда же видна длина крипто-хвоста: он обязан дотягивать содержимое до
+ * начала заполнения, иначе символ меньше нужного.
+ *
+ * `words` — сколько кодовых слов заняло содержимое;
+ * `data` — кодовые слова данных символа (после исправления ошибок);
+ * `capacity` — ёмкость символа в кодовых словах данных.
+ */
+export function paddingProblem(
+  words: number,
+  data: number[],
+  capacity: number,
+): string | null {
+  if (paddingFits(data, words, capacity)) return null;
+  return (
+    'Заполнение символа не сходится: длина кода не соответствует размеру символа — ' +
+    'крипто-хвост короче, чем должен быть.'
+  );
 }
 
 /**
