@@ -269,12 +269,16 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       const serial = result.analysis.sn;
       if (found && !gtin.trim()) setGtin(found.value);
       if (serial && !sn.trim()) setSn(serial.value);
+      const notes: string[] = [];
       if (found || serial) {
-        setRecoveryNote(
+        notes.push(
           'Распознано с этикетки. Сверьте значения с этикеткой и поправьте, если нужно: ' +
             'распознавание ошибается в похожих символах — «l» вместо «1», «O» вместо «0».',
         );
       }
+      // Расхождение штрихкода и текста — об этом нужно сказать сразу.
+      for (const warning of found?.warnings ?? []) notes.push(warning);
+      if (notes.length) setRecoveryNote(notes.join(' '));
     },
     [gtin, sn],
   );
@@ -1257,6 +1261,12 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         GTIN подставляется в код как достоверное значение, по серийному номеру проверяется
         результат. Крипто-хвост (91)/(92) считается по контрольным словам ECC — без знания
         алгоритма подписи. Без подписи код не считается восстановленным.
+      </p>
+      <p className="hint" style={{ marginTop: 6 }}>
+        GTIN не обязательно искать глазами: если на этикетке есть штрихкод, приложение прочитает
+        его по кнопке «Распознать текст» — цифры в штрихкоде не путаются с буквами, а
+        контрольную цифру проверяет декодер. Напечатанное рядом число должно совпасть со
+        штрихкодом — если не совпало, приложение об этом скажет.
       </p>
     </>
   );

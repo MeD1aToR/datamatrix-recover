@@ -16,6 +16,7 @@
  */
 
 import { analyzeOcr, type OcrAnalysis, type OcrLine } from './ocrText';
+import { readGtinBarcode, type GtinBarcode } from './barcode';
 import type { PSM } from 'tesseract.js';
 
 /** Прямоугольник в пикселях кадра. */
@@ -37,6 +38,8 @@ export interface OcrResult {
   lines: OcrLine[];
   /** Разбор: где GTIN, где серийный номер. */
   analysis: OcrAnalysis;
+  /** GTIN, прочитанный со штрихкода на этикетке, если штрихкод есть. */
+  barcode: GtinBarcode | null;
 }
 
 /** Ход распознавания для показа пользователю. */
@@ -59,7 +62,14 @@ export function systemOcrAvailable(): boolean {
   return typeof window !== 'undefined' && 'TextDetector' in window;
 }
 
-/** Готовит кадр к распознаванию: рисует на холст и масштабирует. */
+/**
+ * Готовит кадр к распознаванию: кладёт пиксели на холст и масштабирует.
+ *
+ * Кадр приходит как `ImageData` — это набор пикселей, а не картинка, поэтому
+ * в `drawImage` его передать нельзя: для этого есть `putImageData`. Когда
+ * кадр нужно уменьшить, пиксели сначала кладутся на холст без изменений, а
+ * уже потом холст тянется в нужный размер.
+ */
 function toCanvas(frame: ImageData): HTMLCanvasElement {
   const scale = Math.min(1, MAX_SIDE / Math.max(frame.width, frame.height));
   const width = Math.max(1, Math.round(frame.width * scale));
@@ -69,7 +79,16 @@ function toCanvas(frame: ImageData): HTMLCanvasElement {
   canvas.height = height;
   const ctx = canvas.getContext('2d');
   if (ctx) {
-    ctx.drawImage(frame as unknown as CanvasImageSource, 0, 0, width, height);
+    if (scale === 1) {
+      ctx.putImageData(frame, 0, 0);
+    } else {
+      // Пиксели кладём без изменений, а потом холст тянем в нужный размер.
+      const full = document.createElement('canvas');
+      full.width = frame.width;
+      full.height = frame.height;
+      full.getContext('2d')?.putImageData(frame, 0, 0);
+      ctx.drawImage(full, 0, 0, width, height);
+    }
   }
   return canvas;
 }
@@ -151,24 +170,21 @@ async function getWorker(
           });
         },
       });
-      await worker.setParameters({
-        tessedit_char_whitelist: WHITELIST,
-        // Разметка страницы — как есть: этикетка состоит из отдельных строк,
-        // и распознаватель сам разложит текст на строки.
-        tessedit_pageseg_mode: '3' as PSM,
-      });
+      await worker.setParameters({ tessedit_char_whitelist: WHITELIST });
       return worker;
     })();
   }
   return workerPromise;
 }
 
-/** Распознавание локальным tesseract. */
-async function runTesseractOcr(
+/** Распознаёт кадр с заданной разметкой страницы и собирает строки. */
+async function recognizeWith(
+  worker: import('tesseract.js').Worker,
   frame: ImageData,
+  psm: PSM,
   onProgress?: (progress: OcrProgress) => void,
 ): Promise<OcrLine[]> {
-  const worker = await getWorker(onProgress);
+  await worker.setParameters({ tessedit_pageseg_mode: psm });
   onProgress?.({ stage: 'Распознавание текста…', ratio: -1 });
   const { data } = await worker.recognize(toCanvas(frame), {}, { text: true, blocks: true });
   const lines: OcrLine[] = [];
@@ -194,6 +210,43 @@ async function runTesseractOcr(
   return lines;
 }
 
+/** Склеивает строки двух проходов, убирая повторы. */
+function mergeLines(base: OcrLine[], extra: OcrLine[]): OcrLine[] {
+  const out = [...base];
+  for (const line of extra) {
+    // Тот же текст рядом по вертикали — это одна и та же строка, увиденная
+    // двумя проходами: показывать её дважды незачем.
+    const duplicate = out.some(
+      (other) => other.text === line.text && Math.abs(other.box.y - line.box.y) < 30,
+    );
+    if (duplicate) continue;
+    out.push(line);
+  }
+  return out.sort((a, b) => a.box.y - b.box.y);
+}
+
+/**
+ * Распознавание локальным tesseract.
+ *
+ * Сначала идёт обычная разметка страницы. Если в её результате нет строки с
+ * GTIN, делается второй проход с разметкой «разбросанного текста»: на
+ * этикетке надписи лежат отдельными кусками (цифры, маркировка, срок
+ * годности), и обычная разметка их нередко пропускает, особенно когда на
+ * кадре есть штрихкод — он тянет на себя всё внимание распознавателя.
+ */
+async function runTesseractOcr(
+  frame: ImageData,
+  onProgress?: (progress: OcrProgress) => void,
+): Promise<OcrLine[]> {
+  const worker = await getWorker(onProgress);
+  let lines = await recognizeWith(worker, frame, '3' as PSM, onProgress);
+  if (!analyzeOcr(lines, null).gtin) {
+    const extra = await recognizeWith(worker, frame, '11' as PSM, onProgress);
+    if (extra.length) lines = mergeLines(lines, extra);
+  }
+  return lines;
+}
+
 /**
  * Распознаёт текст на снимке.
  *
@@ -201,19 +254,27 @@ async function runTesseractOcr(
  * справился, включается локальный tesseract.
  */
 export async function runOcr(
-  frame: ImageData,
+  frame: ImageData | null | undefined,
   onProgress?: (progress: OcrProgress) => void,
 ): Promise<OcrResult> {
+  if (!frame || !frame.width || !frame.height) {
+    throw new Error('нет кадра для распознавания');
+  }
+  // Штрихкод читается первым: GTIN с него надёжнее, чем из распознанного
+  // текста, — там цифры не путаются с буквами, а контрольную цифру проверяет
+  // сам декодер.
+  onProgress?.({ stage: 'Читаем штрихкод…', ratio: -1 });
+  const barcode = await readGtinBarcode(frame);
   if (systemOcrAvailable()) {
     try {
       const lines = await runSystemOcr(frame, onProgress);
       if (lines.length) {
-        return { engine: 'system', lines, analysis: analyzeOcr(lines) };
+        return { engine: 'system', lines, analysis: analyzeOcr(lines, barcode), barcode };
       }
     } catch {
       // Системный распознаватель не справился — переходим к локальному.
     }
   }
   const lines = await runTesseractOcr(frame, onProgress);
-  return { engine: 'tesseract', lines, analysis: analyzeOcr(lines) };
+  return { engine: 'tesseract', lines, analysis: analyzeOcr(lines, barcode), barcode };
 }

@@ -20,6 +20,7 @@
 
 import { isValidGtin } from './gtin';
 import { ambiguousLetters } from './ocrSimilar';
+import type { GtinBarcode } from './barcode';
 
 /** Прямоугольник распознанного текста на снимке. */
 export interface OcrBox {
@@ -50,6 +51,8 @@ export interface OcrField {
   confidence: number;
   /** Откуда взято значение: вся строка или часть строки. */
   source: string;
+  /** Положение на снимке, если поле взято не из строки текста, а из штрихкода. */
+  box?: OcrBox;
 }
 
 /** Итог разбора. */
@@ -65,6 +68,12 @@ export interface OcrAnalysis {
 /** Буквы, которые OCR путает с цифрами: только они могут быть частью GTIN. */
 const CONFUSABLE = 'ODQILZASGB';
 
+/**
+ * Мягкие разделители: GTIN на этикетке печатают и с пробелами
+ * («3 760001 043051»), поэтому такие разрывы не обрывают число.
+ */
+const SOFT_SEPARATOR = /[\s\-–—.\/]/;
+
 /** Пометки, по которым на этикетке находят серийный номер. */
 const SN_MARKERS = ['sn', 's/n', 'serial', 'серийн', 'серийный', 'номер'];
 
@@ -76,11 +85,12 @@ const SN_MARKERS = ['sn', 's/n', 'serial', 'серийн', 'серийный', '
  * либо буква-кандидат (помечена знаком «?»).
  */
 function digitCandidates(text: string): { cells: string[]; replaced: number }[] {
-  const out: { cells: string[]; replaced: number }[] = [];
+  // Группы цифр (с похожими буквами) и признак мягкого разрыва после них.
+  const groups: { cells: string[]; replaced: number; softAfter: boolean }[] = [];
   let cells: string[] = [];
   let replaced = 0;
-  const flush = (): void => {
-    if (cells.length >= 8) out.push({ cells, replaced });
+  const flush = (soft: boolean): void => {
+    if (cells.length) groups.push({ cells, replaced, softAfter: soft });
     cells = [];
     replaced = 0;
   };
@@ -95,9 +105,31 @@ function digitCandidates(text: string): { cells: string[]; replaced: number }[] 
       replaced += 1;
       continue;
     }
-    flush();
+    if (SOFT_SEPARATOR.test(char)) {
+      // Мягкий разрыв: группа закончилась, но следующую можно склеить.
+      flush(true);
+      continue;
+    }
+    flush(false);
   }
-  flush();
+  flush(false);
+
+  const out: { cells: string[]; replaced: number }[] = [];
+  for (let i = 0; i < groups.length; i += 1) {
+    if (groups[i].cells.length >= 8) {
+      out.push({ cells: groups[i].cells, replaced: groups[i].replaced });
+    }
+    // Склейка групп подряд: «3 760001 043051» — это одно число.
+    const merged = [...groups[i].cells];
+    let mergedReplaced = groups[i].replaced;
+    for (let j = i + 1; j < groups.length; j += 1) {
+      if (!groups[j - 1].softAfter) break;
+      merged.push(...groups[j].cells);
+      mergedReplaced += groups[j].replaced;
+      if (merged.length > 14) break;
+      if (merged.length >= 8) out.push({ cells: [...merged], replaced: mergedReplaced });
+    }
+  }
   return out;
 }
 
@@ -216,21 +248,50 @@ function verticalGap(a: OcrLine, b: OcrLine): number {
  * Пустые строки и строки короче трёх символов пропускаются: они ничего не
  * дают и только мешают в списке.
  */
-export function analyzeOcr(lines: OcrLine[]): OcrAnalysis {
+export function analyzeOcr(lines: OcrLine[], barcode: GtinBarcode | null = null): OcrAnalysis {
   const usable = lines.filter((line) => line.text.trim().length >= 3);
   const others: OcrLine[] = [];
 
   // 1. GTIN: строка с цифрами, у которой сошлась контрольная цифра.
-  let gtin: OcrField | null = null;
+  let textGtin: OcrField | null = null;
   let gtinLine = -1;
   for (let i = 0; i < usable.length; i += 1) {
     const found = gtinFromLine(usable[i].text);
     if (!found) continue;
     const confidence = Math.min(found.confidence, usable[i].confidence ?? 1);
-    if (!gtin || confidence > gtin.confidence) {
-      gtin = { kind: 'gtin', value: found.value, line: i, warnings: found.warnings, confidence, source: usable[i].text.trim() };
+    if (!textGtin || confidence > textGtin.confidence) {
+      textGtin = {
+        kind: 'gtin',
+        value: found.value,
+        line: i,
+        warnings: found.warnings,
+        confidence,
+        source: usable[i].text.trim(),
+      };
       gtinLine = i;
     }
+  }
+
+  // 1a. Штрихкод — источник надёжнее текста: цифры в нём не путаются с
+  // буквами, а контрольную цифру проверяет декодер. Если текст на этикетке
+  // говорит другое — это обязательно показать, а не спрятать.
+  let gtin: OcrField | null = textGtin;
+  if (barcode) {
+    const warnings: string[] = [];
+    if (textGtin && textGtin.value !== barcode.gtin14) {
+      warnings.push(
+        `По штрихкоду прочитано ${barcode.gtin14}, а в тексте — ${textGtin.value}: сверьте с этикеткой`,
+      );
+    }
+    gtin = {
+      kind: 'gtin',
+      value: barcode.gtin14,
+      line: -1,
+      warnings,
+      confidence: 0.95,
+      source: `штрихкод ${barcode.format}`,
+      box: barcode.box,
+    };
   }
 
   // 2. Серийный номер: строки рядом с GTIN или с пометкой «SN».
@@ -256,6 +317,14 @@ export function analyzeOcr(lines: OcrLine[]): OcrAnalysis {
       if (usable[i].box.y > usable[gtinLine].box.y) score += 20;
     }
     if (value.length >= 6 && value.length <= 14) score += 15;
+    // Серийный номер — обычно смесь букв и цифр. Слово без цифр («МАЙОЛИ»)
+    // серийным номером не бывает, а вот «3 760001 043051» — это неудачно
+    // распознанный GTIN, и в серийный номер он тоже не годится.
+    if (/[0-9]/.test(value) && /[A-Za-z]/.test(value)) score += 10;
+    else if (!/[0-9]/.test(value)) score -= 15;
+    if (/^\d{13,15}$/.test(value)) score -= 25;
+    // Значение собрано из нескольких слов — берём с меньшей уверенностью.
+    if (found.source !== value) score -= 10;
     candidates.push({
       field: {
         kind: 'sn',

@@ -90,6 +90,19 @@ export default function OcrPanel({ frame, onPick, onResult }: OcrPanelProps) {
         ctx.fillText(box.kind === 'gtin' ? 'GTIN' : 'SN', x, Math.max(14, y - 2));
       }
     }
+    // GTIN со штрихкода — обводим сам штрихкод: он и есть источник значения.
+    const barcode = result.barcode;
+    if (barcode) {
+      const { x, y, width, height } = barcode.box;
+      ctx.strokeStyle = '#2ea043';
+      ctx.lineWidth = Math.max(2, Math.round(frame.width / 350));
+      ctx.strokeRect(x, y, width, height);
+      ctx.fillStyle = '#2ea043';
+      ctx.font = `${Math.max(12, Math.round(frame.width / 45))}px sans-serif`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('GTIN', x, Math.max(14, y - 2));
+    }
   }, [frame, result, boxes]);
 
   /** Клик по снимку — выбирает строку под курсором. */
@@ -118,6 +131,12 @@ export default function OcrPanel({ frame, onPick, onResult }: OcrPanelProps) {
         <strong>Распознать текст на этикетке.</strong> Приложение прочитает надписи на снимке и
         покажет, что именно оно увидело: GTIN и серийный номер можно сверить с этикеткой и
         поправить вручную. Распознавание идёт в браузере — снимок никуда не уходит.
+        <div className="hint">
+          GTIN надёжнее брать со штрихкода, а не из распознанного текста: в штрихкоде цифры не
+          путаются с похожими буквами, а контрольную цифру проверяет сам декодер. Если на этикетке
+          есть штрихкод, приложение прочитает и его, а распознанный текст покажет рядом — если
+          значения разошлись, это видно сразу.
+        </div>
         {!systemOcrAvailable() && (
           <div className="hint">
             Системный распознаватель на этом устройстве недоступен — приложение возьмёт свой,
@@ -161,11 +180,24 @@ export default function OcrPanel({ frame, onPick, onResult }: OcrPanelProps) {
             снимке выбирает её; значение можно взять кнопкой ниже.
           </div>
 
+          {result.barcode && (
+            <div className="notice ok">
+              <div>
+                <strong>По штрихкоду прочитано:</strong> {result.barcode.gtin14}
+              </div>
+              <div className="hint">
+                Формат штрихкода: {result.barcode.format}. Это значение надёжнее распознанного
+                текста — сверьте, чтобы напечатанное на этикетке число совпало со штрихкодом.
+              </div>
+            </div>
+          )}
+
           {analysis?.gtin && (
             <div className="notice ok">
               <div>
                 <strong>GTIN найден:</strong> {analysis.gtin.value}
               </div>
+              <div className="hint">Источник: {analysis.gtin.source}</div>
               {analysis.gtin.warnings.map((warning) => (
                 <div key={warning} className="hint">
                   {warning}
