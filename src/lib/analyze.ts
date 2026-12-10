@@ -7,6 +7,7 @@ import {
   parseGs1Flexible,
   type Gs1Element,
 } from './gs1';
+import { decodeBase64 } from './base64';
 import { countryByPrefix, gtin14ToEan13, gs1Prefix, isValidGtin } from './gtin';
 import { checkContent } from './gs1Check';
 
@@ -74,18 +75,12 @@ function toIsoDate(value: string): string | null {
 }
 
 function tryBase64Hex(value: string): { hex: string; byteLength: number } | null {
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value) || value.length % 4 !== 0) return null;
-  try {
-    const binary = atob(value);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-    return {
-      hex: Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join(''),
-      byteLength: bytes.length,
-    };
-  } catch {
-    return null;
-  }
+  const bytes = decodeBase64(value);
+  if (!bytes) return null;
+  return {
+    hex: Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join(''),
+    byteLength: bytes.length,
+  };
 }
 
 /** Основной разбор кода. */

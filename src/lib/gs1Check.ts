@@ -7,6 +7,7 @@
  * восстановление Reed-Solomon, но такой код «Честный знак» не примет.
  */
 
+import { base64Length } from './base64';
 import { GS, parseGs1ElementString } from './gs1';
 import { isValidGtin } from './gtin';
 import { looksSame } from './ocrSimilar';
@@ -95,14 +96,7 @@ const GS_ALIASES = /[␟�]/g;
  * null — значение не похоже на подпись.
  */
 export function signatureLength(value: string): number | null {
-  let decoded: number | null = null;
-  if (/^[A-Za-z0-9+/]+={0,2}$/.test(value) && value.length % 4 === 0) {
-    try {
-      decoded = atob(value).length;
-    } catch {
-      decoded = null;
-    }
-  }
+  const decoded = base64Length(value);
   // Подпись — это 32 или 64 байта: Base64-текст или сырые байты.
   if (decoded === SIGNATURE_BYTES || decoded === SIGNATURE_BYTES * 2) return decoded;
   if (value.length === SIGNATURE_BYTES || value.length === SIGNATURE_BYTES * 2) return value.length;
