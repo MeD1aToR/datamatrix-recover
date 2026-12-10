@@ -13,8 +13,8 @@
 
 import { readBarcodes, type ReadInputBarcodeFormat } from 'zxing-wasm/reader';
 
-import { isValidGtin } from './gtin';
-import { prepareScanner } from './scan';
+import { isValidGtin } from '../lib/gtin';
+import { prepareScanner } from '../app/scan';
 
 /** Прямоугольник в пикселях кадра. */
 export interface BarcodeBox {

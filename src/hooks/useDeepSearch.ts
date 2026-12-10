@@ -11,7 +11,7 @@ import type {
   DeepSearchDone,
   DeepSearchProgress,
   DeepSearchRequest,
-} from '../workers/deepSearch.worker';
+} from '../platform/workers/deepSearch.worker';
 
 /** Состояние глубокого поиска. */
 export interface DeepSearchState {
@@ -82,7 +82,7 @@ export function useDeepSearch() {
       workerRef.current?.terminate();
       setState({ ...INITIAL, running: true });
 
-      const worker = new Worker(new URL('../workers/deepSearch.worker.ts', import.meta.url), {
+      const worker = new Worker(new URL('../platform/workers/deepSearch.worker.ts', import.meta.url), {
         type: 'module',
       });
       workerRef.current = worker;

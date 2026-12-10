@@ -1,8 +1,8 @@
 import { useRef, useState, type ReactNode } from 'react';
 
-import { copyText } from '../lib/download';
+import { copyText } from '../platform/download';
 import { describeAi, formatElementString, type Analysis } from '../lib/analyze';
-import { chzAvailable } from '../lib/chz';
+import { chzAvailable } from '../platform/chz';
 import ChzCheck from './ChzCheck';
 
 interface ParseViewProps {

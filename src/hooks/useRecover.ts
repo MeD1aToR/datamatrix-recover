@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import type { RecoverDone, RecoverJob, RecoverResult } from '../workers/recover.worker';
+import type { RecoverDone, RecoverJob, RecoverResult } from '../platform/workers/recover.worker';
 
 /** Состояние восстановления. */
 export interface RecoverState {
@@ -72,7 +72,7 @@ export function useRecover() {
   /** Воркер создаётся при первом задании и живёт до размонтирования. */
   const ensureWorker = useCallback((): Worker => {
     if (workerRef.current) return workerRef.current;
-    const worker = new Worker(new URL('../workers/recover.worker.ts', import.meta.url), {
+    const worker = new Worker(new URL('../platform/workers/recover.worker.ts', import.meta.url), {
       type: 'module',
     });
 

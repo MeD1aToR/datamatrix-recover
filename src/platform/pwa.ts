@@ -7,7 +7,7 @@
  * новее — показываем предложение обновиться.
  */
 
-import { APP_VERSION } from '../version';
+import { APP_VERSION } from '../lib/version';
 
 export interface ServiceWorkerOptions {
   /** Новая сборка доступна — её можно применить. */

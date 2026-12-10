@@ -8,7 +8,7 @@ import {
   readDataMatrix,
   recoverDataMatrix,
   type RecoveredResult,
-} from '../lib/scan';
+} from '../app/scan';
 import type { ReadResult } from 'zxing-wasm/reader';
 
 export type ScannerState = 'idle' | 'starting' | 'running' | 'error';

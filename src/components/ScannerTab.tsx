@@ -4,10 +4,10 @@ import { nextStage, stageView, type ScanEvent, type ScanStage } from '../app/sca
 import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
 import { adaptFrame } from '../lib/dmFrame';
 import { detectionStatus } from '../lib/detectStatus';
-import type { OcrResult } from '../lib/ocr';
+import type { OcrResult } from '../platform/ocr';
 import { orientCorners } from '../lib/dmPrefix';
 import { estimateSharpness } from '../lib/preprocess';
-import { isGs1, scannerWasmUrl, type RecoveredResult } from '../lib/scan';
+import { isGs1, scannerWasmUrl, type RecoveredResult } from '../app/scan';
 import { useCameraScanner, type CameraScanner } from '../hooks/useCameraScanner';
 import { useDeepSearch } from '../hooks/useDeepSearch';
 import { usePairSearch } from '../hooks/usePairSearch';

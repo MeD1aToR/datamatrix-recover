@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 
-import type { PairSearchProgress } from '../workers/pairSearch.worker';
+import type { PairSearchProgress } from '../platform/workers/pairSearch.worker';
 import BusyButton from './BusyButton';
 
 /**

@@ -7,8 +7,8 @@
  * не замирает, а пользователь видит прогресс и может прервать поиск.
  */
 
-import { runDeepSearch, type DeepProgress } from '../lib/dmDeep';
-import type { Frame, RecoveredCode, RecoveryHints, SymbolCorners } from '../lib/dmRecover';
+import { runDeepSearch, type DeepProgress } from '../../lib/dmDeep';
+import type { Frame, RecoveredCode, RecoveryHints, SymbolCorners } from '../../lib/dmRecover';
 
 /** Запрос на поиск. */
 export interface DeepSearchRequest {

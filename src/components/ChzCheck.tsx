@@ -6,8 +6,8 @@ import {
   checkMarking,
   expirationDays,
   type ChzResult,
-} from '../lib/chz';
-import { categoryTitle, loadCategories, type ChzCategoryMap } from '../lib/chzCategories';
+} from '../platform/chz';
+import { categoryTitle, loadCategories, type ChzCategoryMap } from '../platform/chzCategories';
 import BusyButton from './BusyButton';
 
 interface ChzCheckProps {

@@ -11,7 +11,7 @@ const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 
 /**
  * Кладёт рядом с index.json файл version.json с версией сборки.
  * По нему приложение узнаёт, что на сервере есть новая сборка, и предлагает
- * обновление (см. src/lib/pwa.ts).
+ * обновление (см. src/platform/pwa.ts).
  */
 function versionJson(): Plugin {
   let outDir = 'dist';

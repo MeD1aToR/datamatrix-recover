@@ -9,7 +9,7 @@ import {
 import { gs1ToBytes, parseGs1Flexible, parseGs1Notation, type Gs1Element } from '../lib/gs1';
 import { matrixToPdf, matrixToPngBlob, matrixToSvg } from '../lib/render';
 import { matrixToZpl } from '../lib/zpl';
-import { downloadBlob, downloadText } from '../lib/download';
+import { downloadBlob, downloadText } from '../platform/download';
 
 interface GeneratorTabProps {
   initialContent?: string;

@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { ModuleRef } from '../lib/dmRepair';
 import type { RecoveredCode, RecoveryHints, SymbolCorners } from '../lib/dmRecover';
-import type { RepairDone, RepairRequest } from '../workers/repair.worker';
+import type { RepairDone, RepairRequest } from '../platform/workers/repair.worker';
 
 /** Состояние починки. */
 export interface RepairState {
@@ -49,7 +49,7 @@ export function useRepair() {
       workerRef.current?.terminate();
       setState({ ...INITIAL, running: true });
 
-      const worker = new Worker(new URL('../workers/repair.worker.ts', import.meta.url), {
+      const worker = new Worker(new URL('../platform/workers/repair.worker.ts', import.meta.url), {
         type: 'module',
       });
       workerRef.current = worker;

@@ -12,7 +12,7 @@ import type {
   PairSearchFrame,
   PairSearchProgress,
   PairSearchRequest,
-} from '../workers/pairSearch.worker';
+} from '../platform/workers/pairSearch.worker';
 
 /** Состояние восстановления по паре. */
 export interface PairSearchState {
@@ -74,7 +74,7 @@ export function usePairSearch() {
       workerRef.current?.terminate();
       setState({ ...INITIAL, running: true });
 
-      const worker = new Worker(new URL('../workers/pairSearch.worker.ts', import.meta.url), {
+      const worker = new Worker(new URL('../platform/workers/pairSearch.worker.ts', import.meta.url), {
         type: 'module',
       });
       workerRef.current = worker;

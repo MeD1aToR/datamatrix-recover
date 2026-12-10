@@ -14,11 +14,11 @@ import {
   recoverFromDetector,
   recoverSymbolReport,
   type RecoveryHints,
-} from './dmPipeline';
-import { adaptFrame } from './dmFrame';
-import { SIZE_PRIORITY } from './dmDetect';
-import { bySize, type SymbolInfo } from './dm';
-import { detectCandidatesBySize } from './dmDetect';
+} from '../lib/dmPipeline';
+import { adaptFrame } from '../lib/dmFrame';
+import { SIZE_PRIORITY } from '../lib/dmDetect';
+import { bySize, type SymbolInfo } from '../lib/dm';
+import { detectCandidatesBySize } from '../lib/dmDetect';
 import {
   prefixMismatch,
   prefixProbes,
@@ -27,8 +27,8 @@ import {
   windowRadius,
   type Frame,
   type SymbolCorners,
-} from './dmRecover';
-import { structureCorrelation } from './dmScore';
+} from '../lib/dmRecover';
+import { structureCorrelation } from '../lib/dmScore';
 
 let prepared = false;
 

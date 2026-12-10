@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useRecover } from '../hooks/useRecover';
-import { runOcr, systemOcrAvailable, type OcrProgress, type OcrResult } from '../lib/ocr';
-import type { OcrLine } from '../lib/ocrText';
+import { runOcr, systemOcrAvailable, type OcrProgress, type OcrResult } from '../platform/ocr';
+import type { OcrLine } from '../platform/ocrText';
 import { parseGs1ElementString } from '../lib/gs1';
 import { checkContent } from '../lib/gs1Check';
-import { scannerWasmUrl } from '../lib/scan';
+import { scannerWasmUrl } from '../app/scan';
 import type { RecoveryHints } from '../lib/dmRecover';
 
 /**

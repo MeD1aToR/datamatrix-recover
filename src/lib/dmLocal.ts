@@ -77,22 +77,22 @@ export function localLevels(
   const globalInk = quantile(all, 0.25);
   const globalPaper = quantile(all, 0.75);
 
-  const window: number[] = [];
+  const neighborhood: number[] = [];
   for (let row = 0; row < size; row += 1) {
     for (let col = 0; col < size; col += 1) {
-      window.length = 0;
+      neighborhood.length = 0;
       for (let dr = -radius; dr <= radius; dr += 1) {
         const rr = row + dr;
         if (rr < 0 || rr >= size) continue;
         for (let dc = -radius; dc <= radius; dc += 1) {
           const cc = col + dc;
           if (cc < 0 || cc >= size) continue;
-          window.push(values[rr * size + cc]);
+          neighborhood.push(values[rr * size + cc]);
         }
       }
-      window.sort((a, b) => a - b);
-      let localInk = quantile(window, low);
-      let localPaper = quantile(window, high);
+      neighborhood.sort((a, b) => a - b);
+      let localInk = quantile(neighborhood, low);
+      let localPaper = quantile(neighborhood, high);
       if (localPaper - localInk < MIN_SPAN) {
         localInk = globalInk;
         localPaper = globalPaper;

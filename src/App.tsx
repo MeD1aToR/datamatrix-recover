@@ -5,8 +5,8 @@ import ManualCode from './components/ManualCode';
 import ParseView from './components/ParseView';
 import ScannerTab, { type ScannedCode } from './components/ScannerTab';
 import { analyze } from './lib/analyze';
-import { reloadForUpdate, setupServiceWorker } from './lib/pwa';
-import { APP_VERSION } from './version';
+import { reloadForUpdate, setupServiceWorker } from './platform/pwa';
+import { APP_VERSION } from './lib/version';
 
 type Tab = 'scan' | 'parse' | 'generate';
 

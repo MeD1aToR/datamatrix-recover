@@ -3,7 +3,7 @@
  *
  * Тяжёлые операции — чтение кадра, восстановление по подсказкам, по указанным
  * углам, подбор размера символа — считаются в отдельном потоке. Здесь лежит
- * сама работа, а воркер (`workers/recover.worker.ts`) только принимает задания
+ * сама работа, а воркер (`platform/workers/recover.worker.ts`) только принимает задания
  * и отдаёт результат.
  *
  * Ядро не зависит от DOM: кадр приходит массивом пикселей, а адрес wasm
@@ -11,20 +11,20 @@
  * неоткуда.
  */
 
-import { recoverSymbolReport, type RecoveryReport } from './dmPipeline';
-import { detectCorners, scaleCorners } from './dmPairFrames';
-import { fitCorners, symbolZone, SYMBOL_SIZES_ALL, type SymbolZone } from './dmDetect';
-import { adaptFrame } from './dmFrame';
-import { detectSymbol, type SymbolDetection } from './detectStatus';
+import { recoverSymbolReport, type RecoveryReport } from '../lib/dmPipeline';
+import { detectCorners, scaleCorners } from '../lib/dmPairFrames';
+import { fitCorners, symbolZone, SYMBOL_SIZES_ALL, type SymbolZone } from '../lib/dmDetect';
+import { adaptFrame } from '../lib/dmFrame';
+import { detectSymbol, type SymbolDetection } from '../lib/detectStatus';
 import {
   fitCornersByKnown,
   prefixAgreement,
   prefixBits,
   rotateCorners,
   structureAgreement,
-} from './dmPrefix';
-import { readableSizes, type Frame, type RecoveryHints, type SymbolCorners } from './dmRecover';
-import { enhanceVariants } from './preprocess';
+} from '../lib/dmPrefix';
+import { readableSizes, type Frame, type RecoveryHints, type SymbolCorners } from '../lib/dmRecover';
+import { enhanceVariants } from '../lib/preprocess';
 import {
   collectSymbolHypotheses,
   decodeErrorHint,

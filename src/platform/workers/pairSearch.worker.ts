@@ -8,8 +8,8 @@
  * видит прогресс и может прервать поиск.
  */
 
-import { recoverFromPairFrames, type PairFrameInput } from '../lib/dmPairFrames';
-import type { Frame, RecoveredCode, RecoveryHints, SymbolCorners } from '../lib/dmRecover';
+import { recoverFromPairFrames, type PairFrameInput } from '../../lib/dmPairFrames';
+import type { Frame, RecoveredCode, RecoveryHints, SymbolCorners } from '../../lib/dmRecover';
 
 /** Кадр в запросе. */
 export interface PairSearchFrame {

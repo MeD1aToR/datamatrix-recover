@@ -7,8 +7,8 @@
  * стёртых слов. Поэтому она вынесена в отдельный поток: интерфейс не замирает.
  */
 
-import { repairSymbol, type ModuleRef } from '../lib/dmRepair';
-import type { Frame, RecoveredCode, RecoveryHints, SymbolCorners } from '../lib/dmRecover';
+import { repairSymbol, type ModuleRef } from '../../lib/dmRepair';
+import type { Frame, RecoveredCode, RecoveryHints, SymbolCorners } from '../../lib/dmRecover';
 
 /** Запрос на починку. */
 export interface RepairRequest {

@@ -18,8 +18,8 @@
  * Строки с пометкой «SN» или «S/N» получают приоритет.
  */
 
-import { isValidGtin } from './gtin';
-import { ambiguousLetters } from './ocrSimilar';
+import { isValidGtin } from '../lib/gtin';
+import { ambiguousLetters } from '../lib/ocrSimilar';
 import type { GtinBarcode } from './barcode';
 
 /** Прямоугольник распознанного текста на снимке. */

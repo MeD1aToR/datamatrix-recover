@@ -8,11 +8,11 @@
  * отрисовкой, поэтому интерфейс не замирает, а кнопка показывает, что идёт
  * работа.
  *
- * Сама работа лежит в `lib/recoverJobs.ts`; воркер только принимает задания и
+ * Сама работа лежит в `app/recoverJobs.ts`; воркер только принимает задания и
  * отдаёт результат.
  */
 
-import { runRecoverJob, type RecoverJob, type RecoverResult } from '../lib/recoverJobs';
+import { runRecoverJob, type RecoverJob, type RecoverResult } from '../../app/recoverJobs';
 
 /** Ответ воркера: задание выполнено. */
 export interface RecoverDone {
@@ -22,7 +22,7 @@ export interface RecoverDone {
   problems: string[];
 }
 
-export type { RecoverJob, RecoverResult } from '../lib/recoverJobs';
+export type { RecoverJob, RecoverResult } from '../../app/recoverJobs';
 
 self.onmessage = async (event: MessageEvent<RecoverJob>) => {
   const job = event.data;
