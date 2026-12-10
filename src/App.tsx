@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 
 import GeneratorTab from './components/GeneratorTab';
+import ManualCode from './components/ManualCode';
 import ParseView from './components/ParseView';
 import ScannerTab, { type ScannedCode } from './components/ScannerTab';
 import { analyze } from './lib/analyze';
@@ -20,11 +21,23 @@ export default function App() {
   const [code, setCode] = useState<ScannedCode | null>(null);
   const [seed, setSeed] = useState<string | undefined>(undefined);
   const [updateReady, setUpdateReady] = useState(false);
+  /** Открыта ли справка «о приложении». */
+  const [helpOpen, setHelpOpen] = useState(false);
 
   // Service worker: в проде следит за новой сборкой и предлагает обновиться.
   useEffect(() => {
     setupServiceWorker({ onReady: () => setUpdateReady(true) });
   }, []);
+
+  // Справка закрывается по Escape — так привычнее, чем искать кнопку.
+  useEffect(() => {
+    if (!helpOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setHelpOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [helpOpen]);
 
   const analysis = useMemo(
     () =>
@@ -60,8 +73,10 @@ export default function App() {
       )}
 
       <header className="app-header">
-        <h1>Data Matrix · Честный знак</h1>
-        <p>Сканирование, разбор кода и генерация Data Matrix — прямо в браузере</p>
+        <div className="app-title">
+          <h1>Data Matrix · Честный знак</h1>
+          <p>Сканирование, разбор кода и генерация Data Matrix — прямо в браузере</p>
+        </div>
         <nav className="tabs" role="tablist">
           {TABS.map((t) => (
             <button
@@ -74,6 +89,9 @@ export default function App() {
             </button>
           ))}
         </nav>
+        <button className="btn ghost app-help" onClick={() => setHelpOpen(true)}>
+          О приложении
+        </button>
       </header>
 
       <main className="app-main">
@@ -87,15 +105,21 @@ export default function App() {
               recovery={code?.recovery}
             />
           ) : (
-            <div className="card">
-              <h2>Код не получен</h2>
-              <p className="hint">
-                Отсканируйте код камерой, загрузите фото или введите содержимое вручную на вкладке
-                «Скан».
-              </p>
-              <button className="btn primary" onClick={() => setTab('scan')}>
-                Перейти к сканеру
-              </button>
+            <div className="split">
+              <div className="split-main">
+                <ManualCode onCode={handleCode} />
+              </div>
+              <div className="split-side">
+                <div className="card">
+                  <h2>Код не получен</h2>
+                  <p className="hint">
+                    Отсканируйте код камерой или загрузите фото на вкладке «Скан».
+                  </p>
+                  <button className="btn primary" onClick={() => setTab('scan')}>
+                    Перейти к сканеру
+                  </button>
+                </div>
+              </div>
             </div>
           ))}
         {tab === 'generate' && <GeneratorTab key={seed ?? 'empty'} initialContent={seed} />}
@@ -106,6 +130,47 @@ export default function App() {
         наружу только по кнопке «Проверить в «Честном знаке»» — и только сам код.</p>
         <p className="app-version">v{APP_VERSION}</p>
       </footer>
+
+      {helpOpen && (
+        <div
+          className="help-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="О приложении"
+          onClick={() => setHelpOpen(false)}
+        >
+          <div className="help-dialog" onClick={(event) => event.stopPropagation()}>
+            <div className="spread">
+              <h2 style={{ margin: 0 }}>Что это приложение</h2>
+              <button className="btn ghost" onClick={() => setHelpOpen(false)}>
+                Закрыть
+              </button>
+            </div>
+            <p className="help-lead">
+              Приложение читает коды Data Matrix маркировки «Честный знак» прямо в браузере:
+              берёт кадр с камеры или фото, восстанавливает размытый код по GTIN и серийному
+              номеру с этикетки, разбирает состав кода и генерирует новые символы.
+            </p>
+            <div className="help-list">
+              <div>
+                <b>Скан</b> — кадр и восстановление. Если код не читается, приложение достроит его
+                по значениям с этикетки.
+              </div>
+              <div>
+                <b>Разбор</b> — что зашито в коде: группы, GTIN, серийный номер, крипто-хвост и
+                проверка в «Честном знаке».
+              </div>
+              <div>
+                <b>Генератор</b> — свой символ Data Matrix с выгрузкой в PNG, SVG, PDF или ZPL.
+              </div>
+            </div>
+            <p className="hint">
+              Всё считается на устройстве: снимки и коды никуда не отправляются. Наружу код уходит
+              только по кнопке «Проверить в «Честном знаке»» — и только сам код.
+            </p>
+          </div>
+        </div>
+      )}
     </>
   );
 }
