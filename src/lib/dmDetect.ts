@@ -29,6 +29,14 @@ import {
 /** Квадратные размеры символов Data Matrix ECC200. */
 const SIZES = [10, 12, 14, 16, 18, 20, 22, 24, 26, 32, 36, 40, 44, 48, 52];
 
+/**
+ * Все квадратные размеры символа Data Matrix — для выбора размера вручную.
+ *
+ * В маркировке «Честного знака» встречаются разные: 36×36 у МДЛП, 32×32 у
+ * лекарств, 22×22 у БАД. Размер не угадать — он показан списком.
+ */
+export const SYMBOL_SIZES_ALL = SIZES;
+
 /** Минимальная длина отрезка, чтобы он считался краем символа (пиксели). */
 const MIN_EDGE = 12;
 
@@ -645,10 +653,107 @@ export interface FittedCandidate {
 }
 
 /**
- * Приоритет размеров символа: 36x36 — основной для МДЛП «Честного знака».
- * Остальные размеры проверяются следом, если основной не подошёл.
+ * Приоритет размеров символа: 36x36 — основной для МДЛП «Честного знака»,
+ * 32x32 — для лекарственных препаратов, 22x22 — для БАД.
+ *
+ * Остальные размеры проверяются следом, если основной не подошёл. Порядок
+ * важен: перебор идёт по sizes сверху вниз, и размер, который стоит в хвосте,
+ * до глубокого поиска может не дойти вовсе.
  */
-export const SIZE_PRIORITY = [36, 32, 44, 26, 40, 24, 48, 20, 52, 22, 18, 16, 14, 12, 10];
+export const SIZE_PRIORITY = [36, 32, 22, 26, 44, 24, 40, 48, 20, 52, 18, 16, 14, 12, 10];
+
+/** Прямоугольник кадра, в котором, скорее всего, стоит символ. */
+export interface SymbolZone {
+  /** Левый край зоны в пикселях кадра. */
+  x: number;
+  /** Верхний край зоны в пикселях кадра. */
+  y: number;
+  /** Ширина зоны в пикселях кадра. */
+  width: number;
+  /** Высота зоны в пикселях кадра. */
+  height: number;
+}
+
+/**
+ * Зона кадра, где, скорее всего, стоит символ.
+ *
+ * Нужна ручной разметке углов: показывать человеку весь снимок неудобно —
+ * код занимает на нём малую часть, и кликать по его углам приходится
+ * приглядываясь. Зона и есть предположение, где искать.
+ *
+ * Берётся лучшая гипотеза детектора; если символ не найден вовсе, берётся
+ * самый тёмный блок кадра — на снимке этикетки это обычно и есть код.
+ */
+export function symbolZone(frame: Frame): SymbolZone {
+  let best: { zone: SymbolZone; score: number } | null = null;
+  for (const [, candidates] of detectCandidatesBySize(frame, SIZE_PRIORITY, {
+    budgetMs: 1500,
+    fit: 'none',
+  })) {
+    for (const candidate of candidates) {
+      if (best && candidate.score <= best.score) continue;
+      best = { zone: zoneOfCorners(candidate.corners), score: candidate.score };
+    }
+  }
+  if (best) return best.zone;
+
+  // Символ не найден: показываем самый тёмный блок кадра.
+  const box = darkestBlock(frame);
+  if (box) return box;
+  return { x: 0, y: 0, width: frame.width, height: frame.height };
+}
+
+/** Прямоугольник, описанный четырьмя углами символа. */
+function zoneOfCorners(corners: SymbolCorners): SymbolZone {
+  const points = [corners.topLeft, corners.topRight, corners.bottomRight, corners.bottomLeft];
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const point of points) {
+    if (point.x < minX) minX = point.x;
+    if (point.x > maxX) maxX = point.x;
+    if (point.y < minY) minY = point.y;
+    if (point.y > maxY) maxY = point.y;
+  }
+  return { x: minX, y: minY, width: Math.max(1, maxX - minX), height: Math.max(1, maxY - minY) };
+}
+
+/**
+ * Самый тёмный блок кадра: грубый поиск символа, когда детектор не справился.
+ *
+ * Ищется область, где много тёмных пикселей подряд: у кода это сплошной
+ * finder-шаблон, у остального — нет.
+ */
+function darkestBlock(frame: Frame): SymbolZone | null {
+  const threshold = 110;
+  const step = Math.max(1, Math.round(Math.min(frame.width, frame.height) / 240));
+  let best: { zone: SymbolZone; dark: number } | null = null;
+  const cell = Math.max(8, Math.round(Math.min(frame.width, frame.height) / 24));
+  for (let y = 0; y + cell < frame.height; y += cell) {
+    for (let x = 0; x + cell < frame.width; x += cell) {
+      let dark = 0;
+      for (let yy = y; yy < y + cell; yy += step) {
+        for (let xx = x; xx < x + cell; xx += step) {
+          const index = (yy * frame.width + xx) * 4;
+          if (luma(frame.data, index) < threshold) dark += 1;
+        }
+      }
+      if (!best || dark > best.dark) {
+        best = { zone: { x, y, width: cell, height: cell }, dark };
+      }
+    }
+  }
+  if (!best || best.dark < 8) return null;
+  // Запас вокруг блока: символ шире тёмного пятна в несколько раз.
+  const pad = best.zone.width;
+  return {
+    x: Math.max(0, best.zone.x - pad),
+    y: Math.max(0, best.zone.y - pad),
+    width: Math.min(frame.width, best.zone.width + pad * 2),
+    height: Math.min(frame.height, best.zone.height + pad * 2),
+  };
+}
 
 /** Символ целиком помещается в кадр (с допуском в пару пикселей). */
 function insideFrame(corners: SymbolCorners, frame: Frame): boolean {
@@ -682,6 +787,13 @@ export interface SizeCandidatesOptions {
    * части кода, а не по структуре.
    */
   fitTop?: number;
+  /**
+   * Общий край времени (Date.now): перебор останавливается, когда он пройден.
+   *
+   * Без него бюджет на один размер умножается на число размеров, и поиск
+   * символа не укладывается в отведённое время.
+   */
+  deadline?: number;
 }
 
 /**
@@ -701,7 +813,7 @@ export function* detectCandidatesBySize(
   sizes: number[],
   options: SizeCandidatesOptions = {},
 ): Generator<[number, FittedCandidate[]]> {
-  const { budgetMs = 1200, squareness = 0.15, moduleRange = [2, 12], fit = 'structure', loose = false, fitTop = 0 } = options;
+  const { budgetMs = 1200, squareness = 0.15, moduleRange = [2, 12], fit = 'structure', loose = false, fitTop = 0, deadline = 0 } = options;
   const all = detectCandidates(frame, Number.MAX_SAFE_INTEGER, 0, { loose });
   const binary = loose ? binarizeAdaptive(frame) : binarize(frame);
   const raw = new Map<number, SymbolCandidate[]>();
@@ -712,6 +824,9 @@ export function* detectCandidatesBySize(
   }
 
   for (const size of sizes) {
+    // Общий край времени: размеры перебираются по очереди, и без него на
+    // поздних размерах время уже кончится.
+    if (deadline && Date.now() > deadline) return;
     const list = raw.get(size);
     if (!list) continue;
     const started = Date.now();

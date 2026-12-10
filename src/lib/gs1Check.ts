@@ -13,6 +13,19 @@ import { isValidGtin } from './gtin';
 /** Длина криптографической подписи AI (92) в байтах. */
 export const SIGNATURE_BYTES = 32;
 
+/** Сколько символов Base64 занимает подпись в 32 байта. */
+export const SIGNATURE_CHARS = 44;
+
+/**
+ * Укороченная подпись AI (93) — от скольких до скольких байт.
+ *
+ * У БАД подпись короткая: в настоящем коде «Честного знака» это «mt/q» —
+ * три байта. Всё, что длиннее, — уже не подпись, а остатки повреждённой
+ * полной подписи: такой хвост кодом считаться не должен.
+ */
+export const SHORT_SIGNATURE_MIN = 3;
+export const SHORT_SIGNATURE_MAX = 8;
+
 export interface ContentCheck {
   /** Структура сходится — содержимое можно считать достоверным. */
   ok: boolean;
@@ -85,6 +98,52 @@ export function hasSignature(text: string): boolean {
   return parsed.elements.some((el) => el.ai === '92' || el.ai === '93');
 }
 
+/** Похоже ли значение на Base64-подпись. */
+function looksBase64(value: string): boolean {
+  return /^[A-Za-z0-9+/]+={0,2}$/.test(value) && value.length % 4 === 0;
+}
+
+/**
+ * Проблема с подписью — null, если всё в порядке.
+ *
+ * Подпись в коде маркировки — это **текст Base64**: 44 символа на 32 байта
+ * (или 88 на 64). Сырые байты такой же длины подписью не считаются: ими
+ * забивается любой мусор, попавший в хвост, а подпись должна быть узнаваемой.
+ *
+ * (92) — полная подпись: ровно 32 байта (или 64).
+ * (93) — хвост: у лекарств он тоже полный, а у БАД код укороченный и вместо
+ * (91)/(92) в нём несколько байт подписи. «Честный знак» такие коды принимает,
+ * поэтому короткий (93) ошибкой не считаем — мусорный хвост отсеивается
+ * отсутствием самой группы.
+ */
+export function signatureProblem(ai: string, value: string): string | null {
+  if (!looksBase64(value)) {
+    return (
+      `AI (${ai}): подпись должна быть записана текстом Base64 — ` +
+      `${SIGNATURE_BYTES} байт (${SIGNATURE_CHARS} символов).`
+    );
+  }
+  const length = signatureLength(value);
+  if (length === null) {
+    return `AI (${ai}): значение не похоже на криптографическую подпись.`;
+  }
+  if (length === SIGNATURE_BYTES || length === SIGNATURE_BYTES * 2) return null;
+  if (
+    ai === '93' &&
+    length >= SHORT_SIGNATURE_MIN &&
+    length <= SHORT_SIGNATURE_MAX
+  ) {
+    return null;
+  }
+  if (ai === '93') {
+    return (
+      `AI (93): подпись должна быть ${SIGNATURE_BYTES} байт, получено ${length} ` +
+      `(укороченный хвост — от ${SHORT_SIGNATURE_MIN} до ${SHORT_SIGNATURE_MAX} байт).`
+    );
+  }
+  return `AI (${ai}): подпись должна быть ${SIGNATURE_BYTES} байт, получено ${length}.`;
+}
+
 /**
  * Проверяет, что содержимое кода — правдоподобный код маркировки.
  * Пустой результат problems означает, что всё сходится.
@@ -131,14 +190,9 @@ export function checkContent(text: string, expected: ContentExpectations = {}): 
   if (!signatures.length) {
     problems.push('Нет группы (92) или (93) — криптографическая подпись не найдена.');
   } else {
-    const signature = signatures[0];
-    const length = signatureLength(signature.value);
-    if (length === null) {
-      problems.push(`AI (${signature.ai}): значение не похоже на криптографическую подпись.`);
-    } else if (length !== SIGNATURE_BYTES && length !== SIGNATURE_BYTES * 2) {
-      problems.push(
-        `AI (${signature.ai}): подпись должна быть ${SIGNATURE_BYTES} байт, получено ${length}.`,
-      );
+    for (const signature of signatures) {
+      const problem = signatureProblem(signature.ai, signature.value);
+      if (problem) problems.push(problem);
     }
   }
 

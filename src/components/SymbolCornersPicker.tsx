@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { useRecover } from '../hooks/useRecover';
+import type { SymbolZone } from '../lib/dmDetect';
 import type { SymbolCorners } from '../lib/dmRecover';
-import { canvasPoint } from '../lib/pixels';
+import { canvasPoint, type Point } from '../lib/pixels';
 
 /**
  * Разметка углов символа вручную.
@@ -10,7 +12,14 @@ import { canvasPoint } from '../lib/pixels';
  * блеск, неудачный ракурс. Пользователь показывает, где стоит символ, — дальше
  * приложение доводит углы по известной части кода и читает символ.
  *
- * Порядок кликов — по часовой стрелке от левого верхнего угла.
+ * Показывать весь снимок неудобно: код занимает на нём малую часть, и кликать
+ * по его углам приходится приглядываясь. Поэтому снимок вырезается по зоне,
+ * где символ стоит, и показывается увеличенно — а весь кадр остаётся доступен
+ * кнопкой.
+ *
+ * Порядок кликов — по часовой стрелке, начиная с верхнего левого угла на
+ * фото. Сам символ приложение повернёт в рабочую ориентацию: finder-полосы
+ * слева и снизу, как в коде маркировки.
  */
 
 interface SymbolCornersPickerProps {
@@ -23,75 +32,191 @@ interface SymbolCornersPickerProps {
 }
 
 /** Подписи углов в порядке кликов. */
-const CORNER_NAMES = ['левый верхний', 'правый верхний', 'правый нижний', 'левый нижний'];
+const CORNER_NAMES = ['верхний левый', 'верхний правый', 'нижний правый', 'нижний левый'];
+
+/** Насколько длинная сторона выреза должна быть на экране, px. */
+const VIEW_SIZE = 620;
+
+/** Запас вокруг зоны символа, доля от её размера. */
+const ZONE_PAD = 0.18;
 
 export default function SymbolCornersPicker({ frame, onCancel, onDone }: SymbolCornersPickerProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [points, setPoints] = useState<{ x: number; y: number }[]>([]);
+  const [points, setPoints] = useState<Point[]>([]);
+  /** Зона кадра, где стоит символ. */
+  const [zone, setZone] = useState<SymbolZone | null>(null);
+  /** Показываем вырез зоны, а не весь кадр. */
+  const [zoomed, setZoomed] = useState(false);
+  /** Идёт ли поиск зоны. */
+  const [searching, setSearching] = useState(true);
 
-  /** Перевод клика в пиксели кадра: изображение вписано в поле холста, отступы учитываются. */
-  const toFramePoint = useCallback(
-    (event: React.MouseEvent<HTMLCanvasElement>) => {
-      const canvas = canvasRef.current;
-      if (!canvas) return null;
-      const rect = canvas.getBoundingClientRect();
-      return canvasPoint(canvas, rect, event.clientX, event.clientY);
-    },
-    [],
+  const { run } = useRecover();
+
+  // Зона ищется в отдельном потоке: поиск детектора занимает около секунды,
+  // и на главном потоке он бы заморозил интерфейс.
+  useEffect(() => {
+    let alive = true;
+    setSearching(true);
+    void run({
+      kind: 'zone',
+      data: frame.data.slice().buffer,
+      width: frame.width,
+      height: frame.height,
+    }).then((result) => {
+      if (!alive) return;
+      setSearching(false);
+      if (result && result.kind === 'zone') {
+        setZone(result.zone);
+        setZoomed(true);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [frame, run]);
+
+  /** Показываемый кусок кадра: вырез зоны или весь кадр. */
+  const view = useMemo(() => {
+    if (!zoomed || !zone) {
+      return { x: 0, y: 0, width: frame.width, height: frame.height };
+    }
+    const pad = Math.round(Math.max(zone.width, zone.height) * ZONE_PAD);
+    const x = Math.max(0, Math.round(zone.x - pad));
+    const y = Math.max(0, Math.round(zone.y - pad));
+    return {
+      x,
+      y,
+      width: Math.max(1, Math.min(frame.width - x, Math.round(zone.width + pad * 2))),
+      height: Math.max(1, Math.min(frame.height - y, Math.round(zone.height + pad * 2))),
+    };
+  }, [frame, zone, zoomed]);
+
+  /** Во сколько раз вырез показывается крупнее кадра. */
+  const scale = useMemo(() => {
+    const longest = Math.max(view.width, view.height);
+    if (!longest) return 1;
+    return Math.max(1, Math.min(8, VIEW_SIZE / longest));
+  }, [view]);
+
+  /** Радиус точки разметки в пикселях кадра. */
+  const markerRadius = useMemo(
+    () => Math.max(7, Math.round(frame.width / 120)),
+    [frame.width],
+  );
+
+  /** Радиус точки разметки на холсте. */
+  const drawRadius = Math.max(7, markerRadius * scale);
+
+  /** Перевод точки кадра в пиксели холста. */
+  const toCanvas = useCallback(
+    (point: Point): Point => ({
+      x: (point.x - view.x) * scale,
+      y: (point.y - view.y) * scale,
+    }),
+    [scale, view],
   );
 
   const handleClick = (event: React.MouseEvent<HTMLCanvasElement>) => {
-    const point = toFramePoint(event);
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const point = canvasPoint(canvas, rect, event.clientX, event.clientY);
     if (!point) return;
-    const radius = Math.max(7, Math.round(frame.width / 120));
+    // Холст показывает вырез кадра: координаты холста — координаты выреза.
+    const framePoint = { x: view.x + point.x / scale, y: view.y + point.y / scale };
     // Клик рядом с уже поставленной точкой — переставляет её: иначе точку
     // пришлось бы снимать и ставить заново.
-    const hit = points.findIndex((item) => Math.hypot(item.x - point.x, item.y - point.y) < radius * 1.6);
+    const hit = points.findIndex(
+      (item) => Math.hypot(item.x - framePoint.x, item.y - framePoint.y) < markerRadius * 1.6,
+    );
     if (hit >= 0) {
-      setPoints((prev) => prev.map((item, i) => (i === hit ? point : item)));
+      setPoints((prev) => prev.map((item, i) => (i === hit ? framePoint : item)));
       return;
     }
-    setPoints((prev) => (prev.length >= 4 ? prev : [...prev, point]));
+    setPoints((prev) => (prev.length >= 4 ? prev : [...prev, framePoint]));
   };
 
-  // Рисуем кадр, четыре точки и контур символа.
+  // Рисуем вырез кадра, четыре точки и контур символа.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.width = frame.width;
-    canvas.height = frame.height;
+    canvas.width = Math.max(1, Math.round(view.width * scale));
+    canvas.height = Math.max(1, Math.round(view.height * scale));
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.putImageData(frame, 0, 0);
+
+    ctx.fillStyle = '#f2f0ec';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    // Кадр целиком — источник, из него берётся нужный кусок.
+    const source = document.createElement('canvas');
+    source.width = frame.width;
+    source.height = frame.height;
+    const sourceCtx = source.getContext('2d');
+    if (!sourceCtx) return;
+    sourceCtx.putImageData(frame, 0, 0);
+
+    // Вырез показывается без сглаживания: модули должны остаться резкими,
+    // иначе их не разглядеть.
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(
+      source,
+      view.x,
+      view.y,
+      view.width,
+      view.height,
+      0,
+      0,
+      canvas.width,
+      canvas.height,
+    );
+    ctx.imageSmoothingEnabled = true;
+
+    // На полном кадре зона символа обводится: видно, где искать.
+    if (!zoomed && zone) {
+      const left = (zone.x - view.x) * scale;
+      const top = (zone.y - view.y) * scale;
+      ctx.strokeStyle = '#f5c518';
+      ctx.lineWidth = 3;
+      ctx.setLineDash([8, 6]);
+      ctx.strokeRect(left, top, zone.width * scale, zone.height * scale);
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#f5c518';
+      ctx.font = '16px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('зона символа', left, Math.max(18, top - 4));
+    }
 
     if (points.length >= 2) {
       ctx.strokeStyle = '#e5484d';
-      ctx.lineWidth = Math.max(2, Math.round(frame.width / 400));
+      ctx.lineWidth = Math.max(2, Math.round(canvas.width / 400));
       ctx.beginPath();
       points.forEach((point, index) => {
-        if (index === 0) ctx.moveTo(point.x, point.y);
-        else ctx.lineTo(point.x, point.y);
+        const at = toCanvas(point);
+        if (index === 0) ctx.moveTo(at.x, at.y);
+        else ctx.lineTo(at.x, at.y);
       });
       if (points.length === 4) ctx.closePath();
       ctx.stroke();
     }
 
     points.forEach((point, index) => {
-      const radius = Math.max(7, Math.round(frame.width / 120));
+      const at = toCanvas(point);
       ctx.beginPath();
-      ctx.arc(point.x, point.y, radius, 0, Math.PI * 2);
+      ctx.arc(at.x, at.y, drawRadius, 0, Math.PI * 2);
       ctx.fillStyle = index === points.length - 1 ? '#e5484d' : '#ffffff';
       ctx.fill();
       ctx.lineWidth = 2;
       ctx.strokeStyle = '#e5484d';
       ctx.stroke();
       ctx.fillStyle = index === points.length - 1 ? '#ffffff' : '#e5484d';
-      ctx.font = `${Math.round(radius * 1.4)}px sans-serif`;
+      ctx.font = `${Math.round(drawRadius * 1.4)}px sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(String(index + 1), point.x, point.y);
+      ctx.fillText(String(index + 1), at.x, at.y);
     });
-  }, [frame, points]);
+  }, [drawRadius, frame, points, scale, toCanvas, view, zone, zoomed]);
 
   const ready = points.length === 4;
 
@@ -100,8 +225,19 @@ export default function SymbolCornersPicker({ frame, onCancel, onDone }: SymbolC
       <div className="notice info">
         {ready
           ? 'Углы указаны. Нажмите «Готово» — приложение доведёт их по коду и прочитает символ.'
-          : `Кликните по углам символа по очереди: ${CORNER_NAMES[points.length]}.`}
+          : `Кликните по углам символа по часовой стрелке: ${CORNER_NAMES[points.length]}.`}
+        <div className="hint">
+          Углы ставятся как они видны на фото. Сам символ приложение повернёт в рабочую
+          ориентацию: finder-полосы слева и снизу, как в коде маркировки.
+        </div>
       </div>
+      {zone && (
+        <div className="button-row" style={{ marginTop: 8 }}>
+          <button className="btn" onClick={() => setZoomed((value) => !value)}>
+            {zoomed ? 'Показать весь кадр' : 'Приблизить к символу'}
+          </button>
+        </div>
+      )}
       <canvas
         ref={canvasRef}
         onClick={handleClick}
@@ -115,11 +251,14 @@ export default function SymbolCornersPicker({ frame, onCancel, onDone }: SymbolC
           cursor: 'crosshair',
         }}
       />
-      {points.length > 0 && (
-        <div className="hint" style={{ marginTop: 6 }}>
-          Поставлено точек: {points.length} из 4. Клик по точке переставляет её.
-        </div>
-      )}
+      <div className="hint" style={{ marginTop: 6 }}>
+        {searching
+          ? 'Ищем, где стоит символ…'
+          : zoomed && zone
+            ? 'Показана зона, где стоит символ. Углы ставятся по ней.'
+            : 'Показан весь кадр.'}
+        {points.length > 0 && ` Поставлено точек: ${points.length} из 4. Клик по точке переставляет её.`}
+      </div>
       <div className="button-row" style={{ marginTop: 10 }}>
         <button
           className="btn primary"

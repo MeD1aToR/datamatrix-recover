@@ -2,9 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { bySize, wordModulesOf } from '../lib/dm';
 import { repairPlan, wordsForModules, type ModuleRef, type RepairPlan } from '../lib/dmRepair';
+import { SYMBOL_SIZES_ALL } from '../lib/dmDetect';
 import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
-import { structureCells } from '../lib/dmScore';
-import { pointAt, canvasPoint, symbolView } from '../lib/pixels';
+import { canvasPoint } from '../lib/pixels';
 import BusyButton from './BusyButton';
 
 /**
@@ -15,26 +15,25 @@ import BusyButton from './BusyButton';
  * приложение стирает слова, к которым относятся отмеченные модули, и
  * достраивает код по контрольным словам.
  *
- * Показывается не весь снимок, а только фрагмент, ограниченный указанными
- * углами символа, и он увеличен: на полной фотографии модуль занимает несколько
- * пикселей и повреждённое место не разглядеть.
+ * Символ показан в канонической ориентации: finder-шаблон слева и снизу, как
+ * в коде маркировки. Снимок может быть снят с любого ракурса, и тогда символ
+ * на фото повёрнут — а модули кода со сдвигом, и отметка попадает не в то
+ * место. Поэтому картинка поворачивается и выправляется по четырём углам.
  *
- * По разметке нанесены сетка символа и его служебные модули — finder-шаблоны и
- * контрольные гребёнки. Они в кодовых словах не участвуют, отмечать их
- * бессмысленно; заодно видно, сошлась ли сетка с символом.
+ * Подсветка говорит, где нужна помощь человека:
+ * - зелёным (слабо) — модули, которые сервис прочитал уверенно;
+ * - жёлтым — зоны сомнений: сервис здесь не уверен, и решать должен человек;
+ * - зелёным (ярче) — отмеченное человеком: эти модули стереть, по ним
+ *   Reed-Solomon достроит код.
  *
  * Отметки живут снаружи компонента: починка может не сойтись с первого раза,
  * и размечать заново не нужно — отметки остаются на месте.
- *
- * Подозрительные места подсвечены: приложение уже отметило те слова, которые
- * кажутся испорченными. Остаётся найти те, что не по алфавиту и не по
- * неуверенности, — их снимок показывает, но машина не угадывает.
  */
 
 interface SymbolRepairPickerProps {
   /** Кадр с символом. */
   frame: ImageData;
-  /** Углы символа на кадре. */
+  /** Углы символа на кадре — в канонической ориентации. */
   corners: SymbolCorners;
   /** Размер символа в модулях. */
   size: number;
@@ -42,6 +41,8 @@ interface SymbolRepairPickerProps {
   marks: ModuleRef[];
   /** Отметка изменилась. */
   onMarksChange: (marks: ModuleRef[]) => void;
+  /** Сменился размер символа: приложение пересчитает план починки. */
+  onSizeChange?: (size: number) => void;
   /** Известные значения кода: GTIN, серийный номер. */
   hints?: RecoveryHints;
   /** Идёт ли починка: кнопка показывает спиннер. */
@@ -52,8 +53,41 @@ interface SymbolRepairPickerProps {
   onDone: (marks: ModuleRef[]) => void;
 }
 
-/** Сколько подозрительных слов показываем на картинке. */
-const SUGGESTED_WORDS = 18;
+/** Сколько пикселей на модуль при показе: символ должен быть увеличен. */
+const MODULE_PX_MIN = 10;
+const MODULE_PX_MAX = 20;
+/** Во сколько раз мелкий модуль на снимке увеличивается при показе. */
+const MODULE_ENLARGEMENT = 3;
+
+/** Точка. */
+interface Pt {
+  x: number;
+  y: number;
+}
+
+/**
+ * Аффинное преобразление треугольника источника в треугольник приёмника.
+ *
+ * Символ на снимке виден под углом, поэтому показать его прямоугольником
+ * нельзя: кадр приходится перевести в прямоугольник, а для этого картинку
+ * перекладывают по двум треугольникам.
+ */
+function triangleTransform(
+  src: [Pt, Pt, Pt],
+  dst: [Pt, Pt, Pt],
+): { a: number; b: number; c: number; d: number; e: number; f: number } {
+  const [u0, u1, u2] = src;
+  const [x0, x1, x2] = dst;
+  const denom = (u1.x - u0.x) * (u2.y - u0.y) - (u2.x - u0.x) * (u1.y - u0.y);
+  if (!denom) return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+  const a = ((x1.x - x0.x) * (u2.y - u0.y) - (x2.x - x0.x) * (u1.y - u0.y)) / denom;
+  const b = ((x1.y - x0.y) * (u2.y - u0.y) - (x2.y - x0.y) * (u1.y - u0.y)) / denom;
+  const c = ((x2.x - x0.x) * (u1.x - u0.x) - (x1.x - x0.x) * (u2.x - u0.x)) / denom;
+  const d = ((x2.y - x0.y) * (u1.x - u0.x) - (x1.y - x0.y) * (u2.x - u0.x)) / denom;
+  const e = x0.x - a * u0.x - c * u0.y;
+  const f = x0.y - b * u0.x - d * u0.y;
+  return { a, b, c, d, e, f };
+}
 
 export default function SymbolRepairPicker({
   frame,
@@ -61,6 +95,7 @@ export default function SymbolRepairPicker({
   size,
   marks,
   onMarksChange,
+  onSizeChange,
   hints,
   running = false,
   onCancel,
@@ -71,162 +106,154 @@ export default function SymbolRepairPicker({
 
   // План починки считается один раз: это подсказка приложения, где искать.
   useEffect(() => {
-    setPlan(repairPlan({ data: frame.data, width: frame.width, height: frame.height }, corners, size, { hints }));
+    setPlan(
+      repairPlan(
+        { data: frame.data, width: frame.width, height: frame.height },
+        corners,
+        size,
+        { hints },
+      ),
+    );
   }, [frame, corners, size, hints]);
 
-  /** Центры модулей символа в пикселях кадра. */
-  const centers = useMemo(() => {
-    const out: { x: number; y: number }[] = [];
-    for (let row = 0; row < size; row += 1) {
-      for (let col = 0; col < size; col += 1) {
-        const [x, y] = pointAt(corners, (col + 0.5) / size, (row + 0.5) / size);
-        out.push({ x, y });
-      }
-    }
-    return out;
-  }, [corners, size]);
+  /** Длина края символа на снимке в пикселях — по двум соседним сторонам. */
+  const edgePx = useMemo(() => {
+    const top = Math.hypot(
+      corners.topRight.x - corners.topLeft.x,
+      corners.topRight.y - corners.topLeft.y,
+    );
+    const left = Math.hypot(
+      corners.bottomLeft.x - corners.topLeft.x,
+      corners.bottomLeft.y - corners.topLeft.y,
+    );
+    return (top + left) / 2;
+  }, [corners]);
 
-  /** Размер модуля в пикселях — по расстоянию между соседними центрами. */
-  const moduleSize = useMemo(() => {
-    if (centers.length < 2) return 10;
-    const a = centers[0];
-    const b = centers[1];
-    return Math.hypot(b.x - a.x, b.y - a.y) || 10;
-  }, [centers]);
+  /** Сколько пикселей занимает модуль на показе. */
+  const modulePx = useMemo(() => {
+    const onPhoto = edgePx / size;
+    const enlarged = Math.round(onPhoto * MODULE_ENLARGEMENT);
+    return Math.max(MODULE_PX_MIN, Math.min(MODULE_PX_MAX, enlarged));
+  }, [edgePx, size]);
 
-  /**
-   * Фрагмент кадра с символом: по указанным углам, с запасом и увеличением.
-   */
-  const view = useMemo(
-    () => symbolView(corners, moduleSize, frame.width, frame.height),
-    [corners, moduleSize, frame.width, frame.height],
-  );
+  /** Сторона холста: символ показан квадратом, как его и читают. */
+  const canvasSize = useMemo(() => size * modulePx, [size, modulePx]);
 
   /**
-   * Подозрительные слова, которые человек ещё не отметил.
-   *
-   * Отмеченные слова показываются отдельно (красным), поэтому из подсветки
-   * они убраны: иначе собственные отметки не разглядеть.
+   * Модули, в которых сервис не уверен: их и смотрит человек.
+   * Отмеченные человеком из подсветки убираются: человек уже решил, что там
+   * не так, и место показано зелёным.
    */
-  const suspects = useMemo(() => {
-    if (!plan) return [] as number[];
-    const marked = new Set(wordsForModules(size, marks));
-    return plan.suspects.filter((word) => !marked.has(word));
+  const doubt = useMemo(() => {
+    const marked = new Set(marks.map(([row, col]) => row * size + col));
+    return new Set((plan?.doubt ?? []).filter((index) => !marked.has(index)));
   }, [plan, marks, size]);
 
-  /** Модули слов-подозреваемых: их подсвечиваем оранжевым. */
-  const suggested = useMemo(() => {
-    const modules = wordModulesOf(bySize(size));
+  /** Отмеченные человеком модули — по индексам в сетке. */
+  const markedSet = useMemo(() => {
     const out = new Set<number>();
-    for (const word of suspects.slice(0, SUGGESTED_WORDS)) {
-      for (const [row, col] of modules[word] ?? []) out.add(row * size + col);
-    }
+    for (const [row, col] of marks) out.add(row * size + col);
     return out;
-  }, [suspects, size]);
+  }, [marks, size]);
 
-  /** Служебные модули: finder-шаблоны и контрольные гребёнки. */
-  const service = useMemo(() => {
-    const out = new Set<number>();
-    for (const cell of structureCells(bySize(size))) out.add(cell.row * size + cell.col);
-    return out;
-  }, [size]);
-
-  // Рисуем фрагмент с символом, сетку, гребёнки, подсветку подозрительных мест и отметки.
+  // Рисуем символ в канонической ориентации, сетку и подсветку.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.width = Math.max(1, Math.round(view.width * view.zoom));
-    canvas.height = Math.max(1, Math.round(view.height * view.zoom));
+    canvas.width = canvasSize;
+    canvas.height = canvasSize;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    // Кадр целиком — источник, из него вырезается нужный кусок.
+    // Кадр целиком — источник, из него берётся нужный кусок.
     const source = document.createElement('canvas');
     source.width = frame.width;
     source.height = frame.height;
     const sourceCtx = source.getContext('2d');
     if (!sourceCtx) return;
     sourceCtx.putImageData(frame, 0, 0);
-    ctx.drawImage(
-      source,
-      view.x,
-      view.y,
-      view.width,
-      view.height,
-      0,
-      0,
-      canvas.width,
-      canvas.height,
-    );
 
-    /** Точка кадра → точка холста. */
-    const toCanvas = (x: number, y: number) => ({
-      x: (x - view.x) * view.zoom,
-      y: (y - view.y) * view.zoom,
-    });
+    const side = canvasSize;
+    /** Точка кадра → точка холста (символ показан прямоугольником). */
+    const dest: [Pt, Pt, Pt, Pt] = [
+      { x: 0, y: 0 },
+      { x: side, y: 0 },
+      { x: side, y: side },
+      { x: 0, y: side },
+    ];
+    const src: [Pt, Pt, Pt, Pt] = [
+      corners.topLeft,
+      corners.topRight,
+      corners.bottomRight,
+      corners.bottomLeft,
+    ];
+
+    // Два треугольника: так кадр выправляется в прямоугольник.
+    ctx.fillStyle = '#f2f0ec';
+    ctx.fillRect(0, 0, side, side);
+    for (const [i, j, k] of [
+      [0, 1, 2],
+      [0, 2, 3],
+    ]) {
+      const t = triangleTransform(
+        [src[i], src[j], src[k]],
+        [dest[i], dest[j], dest[k]],
+      );
+      ctx.save();
+      ctx.setTransform(t.a, t.b, t.c, t.d, t.e, t.f);
+      ctx.beginPath();
+      ctx.moveTo(dest[i].x, dest[i].y);
+      ctx.lineTo(dest[j].x, dest[j].y);
+      ctx.lineTo(dest[k].x, dest[k].y);
+      ctx.closePath();
+      ctx.clip();
+      ctx.drawImage(source, 0, 0);
+      ctx.restore();
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
 
     // Сетка символа: видно, сошлась ли она с картинкой.
+    const cell = side / size;
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.3)';
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let i = 0; i <= size; i += 1) {
-      const top = toCanvas(...pointAt(corners, i / size, 0));
-      const bottom = toCanvas(...pointAt(corners, i / size, 1));
-      ctx.moveTo(top.x, top.y);
-      ctx.lineTo(bottom.x, bottom.y);
-      const left = toCanvas(...pointAt(corners, 0, i / size));
-      const right = toCanvas(...pointAt(corners, 1, i / size));
-      ctx.moveTo(left.x, left.y);
-      ctx.lineTo(right.x, right.y);
+      ctx.moveTo(i * cell, 0);
+      ctx.lineTo(i * cell, side);
+      ctx.moveTo(0, i * cell);
+      ctx.lineTo(side, i * cell);
     }
     ctx.stroke();
 
-    const cell = moduleSize * view.zoom;
-    const half = cell / 2;
-
-    // Служебные модули: finder-шаблоны и контрольные гребёнки.
-    ctx.fillStyle = 'rgba(64, 156, 255, 0.38)';
-    for (const index of service) {
-      const center = centers[index];
-      if (!center) continue;
-      const p = toCanvas(center.x, center.y);
-      ctx.fillRect(p.x - half, p.y - half, cell, cell);
+    // Зелёным (слабо) — модули, которые сервис прочитал уверенно.
+    ctx.fillStyle = 'rgba(46, 160, 67, 0.10)';
+    for (let index = 0; index < size * size; index += 1) {
+      if (doubt.has(index) || markedSet.has(index)) continue;
+      const row = Math.floor(index / size);
+      const col = index % size;
+      ctx.fillRect(col * cell, row * cell, cell, cell);
     }
 
-    ctx.fillStyle = 'rgba(255, 176, 32, 0.45)';
-    for (const index of suggested) {
-      const center = centers[index];
-      if (!center) continue;
-      const p = toCanvas(center.x, center.y);
-      ctx.fillRect(p.x - half, p.y - half, cell, cell);
+    // Жёлтым — зоны сомнений: здесь сервис не уверен, и решает человек.
+    ctx.fillStyle = 'rgba(255, 196, 0, 0.45)';
+    for (const index of doubt) {
+      const row = Math.floor(index / size);
+      const col = index % size;
+      ctx.fillRect(col * cell, row * cell, cell, cell);
     }
 
-    ctx.fillStyle = 'rgba(229, 72, 77, 0.75)';
+    // Зелёным (ярче) — отмеченное человеком: эти модули стереть, по ним
+    // Reed-Solomon достроит код.
+    ctx.fillStyle = 'rgba(46, 160, 67, 0.30)';
     for (const [row, col] of marks) {
-      const center = centers[row * size + col];
-      if (!center) continue;
-      const p = toCanvas(center.x, center.y);
-      ctx.fillRect(p.x - half, p.y - half, cell, cell);
+      ctx.fillRect(col * cell, row * cell, cell, cell);
     }
 
-    // Контур символа: четыре угла.
+    // Контур символа.
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
     ctx.lineWidth = Math.max(1, Math.round(frame.width / 600));
-    ctx.beginPath();
-    const cornersPoints = [
-      pointAt(corners, 0, 0),
-      pointAt(corners, 1, 0),
-      pointAt(corners, 1, 1),
-      pointAt(corners, 0, 1),
-    ];
-    cornersPoints.forEach(([x, y], index) => {
-      const p = toCanvas(x, y);
-      if (index === 0) ctx.moveTo(p.x, p.y);
-      else ctx.lineTo(p.x, p.y);
-    });
-    ctx.closePath();
-    ctx.stroke();
-  }, [frame, centers, marks, moduleSize, suggested, service, size, corners, view]);
+    ctx.strokeRect(0, 0, side, side);
+  }, [frame, size, modulePx, canvasSize, doubt, markedSet, marks, corners]);
 
   /** Клик по модулю — отметка или снятие отметки. */
   const handleClick = useCallback(
@@ -238,27 +265,16 @@ export default function SymbolRepairPicker({
       // иначе отметка встаёт не под курсором.
       const point = canvasPoint(canvas, rect, event.clientX, event.clientY);
       if (!point) return;
-      // Точка холста → точка кадра: обратно через вырезку и увеличение.
-      const frameX = view.x + point.x / view.zoom;
-      const frameY = view.y + point.y / view.zoom;
-      let best = -1;
-      let bestDistance = moduleSize;
-      centers.forEach((center, index) => {
-        const distance = Math.hypot(center.x - frameX, center.y - frameY);
-        if (distance < bestDistance) {
-          bestDistance = distance;
-          best = index;
-        }
-      });
-      if (best < 0) return;
-      const row = Math.floor(best / size);
-      const col = best % size;
+      const cell = canvas.width / size;
+      const col = Math.floor(point.x / cell);
+      const row = Math.floor(point.y / cell);
+      if (row < 0 || col < 0 || row >= size || col >= size) return;
       const exists = marks.some(([r, c]) => r === row && c === col);
       onMarksChange(
         exists ? marks.filter(([r, c]) => !(r === row && c === col)) : [...marks, [row, col]],
       );
     },
-    [centers, marks, moduleSize, size, view, onMarksChange],
+    [marks, size, onMarksChange],
   );
 
   const markedWords = wordsForModules(size, marks);
@@ -276,11 +292,12 @@ export default function SymbolRepairPicker({
    * а человек добавляет отметки лишь там, где видит повреждение сам.
    */
   const markSuspects = useCallback(() => {
+    if (!plan) return;
     const modules = wordModulesOf(bySize(size));
     const room = Math.max(0, erasable - markedWords.length);
     const merged = [...marks];
     const seen = new Set(marks.map(([row, col]) => `${row},${col}`));
-    for (const word of suspects.slice(0, room)) {
+    for (const word of plan.suspects.slice(0, room)) {
       for (const [row, col] of modules[word] ?? []) {
         const key = `${row},${col}`;
         if (seen.has(key)) continue;
@@ -289,17 +306,35 @@ export default function SymbolRepairPicker({
       }
     }
     onMarksChange(merged);
-  }, [erasable, markedWords.length, marks, onMarksChange, suspects, size]);
+  }, [erasable, markedWords.length, marks, onMarksChange, plan, size]);
 
   return (
     <div style={{ marginTop: 12 }}>
       <div className="notice info">
-        Отметьте модули, которые на снимке читаются неверно: оранжевым показаны
-        места, которые приложение уже считает испорченными. Каждая отметка
-        стирает слово целиком — отмеченного модуля достаточно. На картинке только
-        фрагмент с выделенными углами, увеличенный. Синие модули — служебные
-        (finder-шаблоны и контрольные гребёнки): в кодовых словах их нет,
-        отмечать их бессмысленно.
+        Приложение показывает, где сомневается: <strong>жёлтым</strong> отмечены модули, которые
+        прочитаны неуверенно — именно там нужна ваша помощь. Отметьте эти модули: они станут
+        зелёными (ярче), и приложение сотрёт слова, к которым они относятся, а код достроит по
+        контрольным словам. Зелёным (слабо) отмечены модули, которые сервис прочитал уверенно —
+        их трогать не нужно. Символ показан в правильной ориентации: finder-полосы слева и снизу.
+      </div>
+      <div className="field" style={{ marginTop: 10 }}>
+        <span>Размер символа</span>
+        <select
+          value={size}
+          onChange={(event) => onSizeChange?.(Number(event.target.value))}
+          style={{ width: '100%' }}
+        >
+          {SYMBOL_SIZES_ALL.map((value) => (
+            <option key={value} value={value}>
+              {value}×{value} модулей
+            </option>
+          ))}
+        </select>
+        <div className="hint">
+          Размер выбирается по этикетке: в маркировке «Честного знака» встречаются разные — 36×36 у
+          МДЛП, 32×32 у лекарств, 22×22 у БАД. При смене размера отметки сбрасываются: они
+          относятся к конкретной сетке модулей.
+        </div>
       </div>
       <canvas
         ref={canvasRef}
@@ -349,10 +384,10 @@ export default function SymbolRepairPicker({
         <button
           className="btn"
           onClick={markSuspects}
-          disabled={!suspects.length || overLimit}
+          disabled={!plan?.suspects.length || overLimit}
           title="Отметить слова, которые приложение считает испорченными"
         >
-          Отметить подозрительные{suspects.length ? ` (${suspects.length})` : ''}
+          Отметить подозрительные{plan?.suspects.length ? ` (${plan.suspects.length})` : ''}
         </button>
         <button className="btn" onClick={() => onMarksChange([])} disabled={!marks.length}>
           Сбросить

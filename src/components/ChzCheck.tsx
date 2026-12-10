@@ -51,6 +51,7 @@ function daysPhrase(days: number): string {
 function circulationText(status: string | undefined): string | null {
   if (status === 'in_circulation') return 'в обороте';
   if (status === 'ofd_retail_error') return 'ошибка ОФД';
+  if (status === 'RETIRED') return 'выведен из оборота';
   return null;
 }
 
@@ -93,6 +94,8 @@ export default function ChzCheck({ code }: ChzCheckProps) {
   const days = result ? expirationDays(result) : null;
   const circulation = result ? circulationText(result.outerStatus) : null;
   const maker = result ? result.producerName || result.manufacturer : null;
+  // Срок годности: у БАД он лежит в карточке товара, а не в общих полях.
+  const expDate = result ? result.expDate ?? result.bio?.expirationDate : undefined;
 
   return (
     <>
@@ -132,13 +135,14 @@ export default function ChzCheck({ code }: ChzCheckProps) {
 
           <p className="chz-lead">{verdict.lead}</p>
           {verdict.detail && <p className="chz-detail">Ответ сервиса: {verdict.detail}</p>}
+          {verdict.note && <p className="chz-detail">{verdict.note}</p>}
           <p className="chz-advice">
             <strong>Что делать:</strong> {verdict.advice}
           </p>
 
           {result.productName && <div className="chz-name">{result.productName}</div>}
 
-          {(result.category || result.categoryName || result.expDate || circulation) && (
+          {(result.category || result.categoryName || expDate || circulation) && (
             <div className="chz-facts">
               {(result.category || result.categoryName) && (
                 <div>
@@ -154,11 +158,11 @@ export default function ChzCheck({ code }: ChzCheckProps) {
                   <span className="chz-value">{circulation}</span>
                 </div>
               )}
-              {result.expDate && (
+              {expDate && (
                 <div>
                   <span className="chz-label">Годен до</span>
                   <span className="chz-value">
-                    {formatDate(result.expDate)}
+                    {formatDate(expDate)}
                     {days !== null && <span className="chz-more"> · {daysPhrase(days)}</span>}
                   </span>
                 </div>
@@ -223,6 +227,97 @@ export default function ChzCheck({ code }: ChzCheckProps) {
               <span>{item}</span>
             </div>
           ))}
+
+          {result.bio && (
+            <>
+              <div className="chz-eyebrow" style={{ marginTop: 14 }}>
+                Карточка товара
+              </div>
+              {result.bio.brand && (
+                <div className="kv">
+                  <span>Бренд</span>
+                  <span>{result.bio.brand}</span>
+                </div>
+              )}
+              {result.bio.producer && (
+                <div className="kv">
+                  <span>Изготовитель</span>
+                  <span>
+                    {result.bio.producer}
+                    {result.bio.producerInn ? `, ИНН ${result.bio.producerInn}` : ''}
+                  </span>
+                </div>
+              )}
+              {result.bio.releaseForm && (
+                <div className="kv">
+                  <span>Форма выпуска</span>
+                  <span>{result.bio.releaseForm}</span>
+                </div>
+              )}
+              {result.bio.expirationDate && (
+                <div className="kv">
+                  <span>Годен до</span>
+                  <span>{formatDate(result.bio.expirationDate)}</span>
+                </div>
+              )}
+              {result.bio.producedDate && (
+                <div className="kv">
+                  <span>Изготовлен</span>
+                  <span>{formatDate(result.bio.producedDate)}</span>
+                </div>
+              )}
+              {result.bio.catalogCategory && (
+                <div className="kv">
+                  <span>Группа</span>
+                  <span>{result.bio.catalogCategory}</span>
+                </div>
+              )}
+              {result.bio.tnvd && (
+                <div className="kv">
+                  <span>Код ТНВЭД</span>
+                  <span>{result.bio.tnvd}</span>
+                </div>
+              )}
+              {result.bio.certNumber && (
+                <div className="kv">
+                  <span>Свидетельство о регистрации</span>
+                  <span>{result.bio.certNumber}</span>
+                </div>
+              )}
+            </>
+          )}
+
+          {result.salePoint && (result.salePoint.storeName || result.salePoint.legalEntity) && (
+            <>
+              <div className="chz-eyebrow" style={{ marginTop: 14 }}>
+                Где продан
+              </div>
+              {result.salePoint.storeName && (
+                <div className="kv">
+                  <span>Магазин</span>
+                  <span>{result.salePoint.storeName}</span>
+                </div>
+              )}
+              {result.salePoint.legalEntity && (
+                <div className="kv">
+                  <span>Организация</span>
+                  <span>{result.salePoint.legalEntity}</span>
+                </div>
+              )}
+              {result.salePoint.address && (
+                <div className="kv">
+                  <span>Адрес</span>
+                  <span>{result.salePoint.address}</span>
+                </div>
+              )}
+              {result.salePoint.receiptDate && (
+                <div className="kv">
+                  <span>Чек от</span>
+                  <span>{formatDate(result.salePoint.receiptDate)}</span>
+                </div>
+              )}
+            </>
+          )}
 
           {checkedAt && <div className="chz-stamp">Проверено {formatStamp(checkedAt)}</div>}
         </div>

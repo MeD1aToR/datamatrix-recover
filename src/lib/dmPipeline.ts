@@ -19,15 +19,12 @@
  * дальше, а частичный ответ возвращается только в конце.
  */
 
-import { bySize, type SymbolInfo } from './dm';
-import { detectCandidatesBySize, fitCorners, SIZE_PRIORITY } from './dmDetect';
+import { detectCandidatesBySize, fitCorners, SIZE_PRIORITY, type FittedCandidate } from './dmDetect';
+import { fitCornersByKnown, prefixAgreement, prefixBits, rotateCorners } from './dmPrefix';
 import {
   calibratePhase,
   collectCandidates,
-  digitWords,
   MAX_CANDIDATES,
-  prefixMismatch,
-  prefixProbes,
   readingsForValues,
   sampleGrid,
   spreadPerSize,
@@ -100,13 +97,18 @@ export function recoverSymbol(
 /**
  * То же, но с объяснением: если код не принят, возвращается, что с ним
  * не так (пустой крипто-хвост, неверная контрольная цифра и тому подобное).
+ *
+ * sizes — какие размеры символа проверять. Размер известен заранее, когда
+ * символ нашли детектором: перебор остальных размеров в разы дороже, а
+ * результата не даёт.
  */
 export function recoverSymbolReport(
   frame: Frame,
   corners: SymbolCorners,
   hints?: RecoveryHints,
+  sizes?: number[],
 ): RecoveryReport {
-  const report = recoverPipeline(frame, corners, hints);
+  const report = recoverPipeline(frame, corners, hints, sizes);
   return { code: report.code, problems: report.problems };
 }
 
@@ -120,9 +122,10 @@ export function recoverPipeline(
   frame: Frame,
   corners: SymbolCorners,
   hints?: RecoveryHints,
+  sizes?: number[],
 ): PipelineReport {
   const startedAt = Date.now();
-  const candidates = collectCandidates(frame, corners);
+  const candidates = collectCandidates(frame, corners, sizes);
   const stages: StageReport[] = [];
   if (!candidates.length) {
     return {
@@ -281,6 +284,38 @@ export function recoverPipeline(
   };
 }
 
+/**
+ * Совпадение гипотезы с известной частью кода и лучший поворот символа.
+ *
+ * Считается по всем четырём поворотам: детектор не всегда знает, как повёрнут
+ * символ, а на снимке с маркировкой он обычно повёрнут.
+ *
+ * Это главный признак настоящей сетки: у неё известное начало кода читается
+ * верно, у случайной — нет. Поэтому гипотезы отбираются по нему, а не по
+ * структуре символа: на упаковке с текстом структурная оценка такая же, как на
+ * настоящем символе.
+ */
+export function agreementOf(
+  frame: Frame,
+  corners: SymbolCorners,
+  size: number,
+  hints?: RecoveryHints,
+): { agreement: number; turn: number } {
+  if (!hints?.gtin) return { agreement: 0, turn: 0 };
+  const bits = prefixBits(size, hints);
+  if (!bits.length) return { agreement: 0, turn: 0 };
+  let best = -1;
+  let bestTurn = 0;
+  for (let turn = 0; turn < 4; turn += 1) {
+    const value = prefixAgreement(frame, rotateCorners(corners, turn), size, bits);
+    if (value > best) {
+      best = value;
+      bestTurn = turn;
+    }
+  }
+  return { agreement: best, turn: bestTurn };
+}
+
 /** Настройки поиска символа собственным детектором. */
 export interface DetectorRecoveryOptions {
   /** Сколько гипотез проверяем восстановлением. */
@@ -293,17 +328,6 @@ export interface DetectorRecoveryOptions {
   totalMs?: number;
 }
 
-/** Ожидаемое начало кода по введённому GTIN: FNC1 + AI(01) + пары цифр. */
-function gtinPrefixCandidates(gtin: string): number[][] {
-  const digits = gtin.replace(/\D/g, '');
-  if (digits.length < 8) return [];
-  const body = digitWords(digits);
-  return [
-    [232, 131, ...body],
-    [232, ...body],
-  ];
-}
-
 /**
  * Восстановление по геометрии собственного детектора.
  *
@@ -312,67 +336,109 @@ function gtinPrefixCandidates(gtin: string): number[][] {
  * гипотезы сетки даже на замазанном коде.
  *
  * Порядок работы:
- * 1. детектор даёт гипотезы, дешёвые фильтры отсекают случайные сетки;
- * 2. быстрая подгонка углов (структура символа);
- * 3. отбор по содержимому: начало кода должно совпасть с введённым GTIN;
- * 4. точная подгонка углов и восстановление для отобранных гипотез.
+ * 1. детектор даёт гипотезы всех размеров; углы доводятся по структуре
+ *    символа — после подгонки настоящий символ выходит на первое место даже
+ *    там, где его исходная оценка была низкой;
+ * 2. гипотезы ранжируются по совпадению с **известной частью кода** (GTIN и
+ *    серийный номер с этикетки): у настоящей сетки известное начало читается
+ *    верно, у случайной — нет. Структурная оценка обманчива: на упаковке с
+ *    текстом она так же высока, как на настоящем символе;
+ * 3. для отобранных гипотез геометрия доводится двумя способами — по
+ *    структуре символа и по известной части кода; каждый способ даёт свой
+ *    вариант сетки;
+ * 4. по готовой сетке идёт восстановление **этого размера**: перебирать все
+ *    остальные размеры смысла нет — размер уже известен.
  */
 export function recoverFromDetector(
   frame: Frame,
   hints?: RecoveryHints,
   options: DetectorRecoveryOptions = {},
 ): { code: RecoveredCode | null; problems: string[]; tried: number } {
-  const { attempts = 6, sizes = SIZE_PRIORITY, budgetMs = 1200, totalMs = 9000 } = options;
+  const { attempts = 8, sizes = SIZE_PRIORITY, budgetMs = 3000, totalMs = 9000 } = options;
   const problems: string[] = [];
   let tried = 0;
   const startedAt = Date.now();
+  const deadline = startedAt + totalMs;
 
-  const groups = detectCandidatesBySize(frame, sizes, { budgetMs });
-  const expected = hints?.gtin ? gtinPrefixCandidates(hints.gtin) : [];
-
-  for (const [size, candidates] of groups) {
-    if (Date.now() - startedAt > totalMs) break;
-    const si: SymbolInfo = bySize(size);
-    // Отбор по содержимому: гипотеза, где читается известный GTIN, — настоящая.
-    const shortlist: { candidate: (typeof candidates)[number]; mismatch: number }[] = [];
-    if (expected.length) {
-      const probes = prefixProbes(si, expected[0].length);
-      for (const candidate of candidates) {
-        let mismatch = expected[0].length;
-        for (const words of expected) {
-          mismatch = Math.min(mismatch, prefixMismatch(frame, candidate.corners, si, probes, words));
-        }
-        if (mismatch <= 3) shortlist.push({ candidate, mismatch });
-      }
-      shortlist.sort((a, b) => a.mismatch - b.mismatch);
-    }
-    const list = shortlist.length
-      ? [
-          ...shortlist.map((item) => item.candidate),
-          // Отбор по содержимому — приоритет, но не единственный: если гипотеза
-          // читает GTIN плохо (фото сильно повреждено), верная сетка может
-          // остаться вне шортлиста — добавляем лучшие по оценке структуры.
-          ...candidates
-            .slice(0, attempts)
-            .filter((c) => !shortlist.some((item) => item.candidate === c)),
-        ]
-      : candidates.slice(0, attempts);
-
-    for (const candidate of list.slice(0, attempts * 2)) {
-      if (Date.now() - startedAt > totalMs) break;
+  /**
+   * Проверяет список гипотез; код — если нашёлся.
+   *
+   * Геометрия доводится двумя способами, и оба нужны:
+   *  - по структуре символа — на сильно искажённых снимках, где доводка по
+   *    коду уводит сетку в шум;
+   *  - по известной части кода — там, где содержимое видно, а структура
+   *    символа врёт (например, символ БАД на упаковке).
+   */
+  const tryHypotheses = (
+    list: { size: number; candidate: FittedCandidate; turn: number }[],
+    stopAt: number,
+  ): RecoveredCode | null => {
+    for (const item of list) {
+      if (Date.now() > stopAt) return null;
       tried += 1;
-      const precise = fitCorners(frame, {
-        corners: candidate.corners,
-        size: candidate.size,
-        score: candidate.score,
-      });
-      const report = recoverSymbolReport(frame, precise.corners, hints);
-      if (report.code) {
-        return { code: report.code, problems: [], tried };
+      // Символ может быть повёрнут: при отборе гипотез найден лучший поворот,
+      // и читать надо именно в нём.
+      const turned = rotateCorners(item.candidate.corners, item.turn);
+      const geometries: SymbolCorners[] = [
+        fitCorners(frame, {
+          corners: turned,
+          size: item.size,
+          score: item.candidate.score,
+        }).corners,
+      ];
+      if (hints?.gtin) {
+        geometries.push(fitCornersByKnown(frame, turned, item.size, hints).corners);
       }
-      if (report.problems.length && !problems.length) problems.push(...report.problems);
+      for (const corners of geometries) {
+        // Размер известен: перебор остальных размеров не нужен.
+        const report = recoverSymbolReport(frame, corners, hints, [item.size]);
+        if (report.code) return report.code;
+        if (report.problems.length && !problems.length) problems.push(...report.problems);
+      }
     }
+    return null;
+  };
+
+  // Гипотезы детектора: все размеры, углы подогнаны по структуре символа.
+  // Подгонка обязательна: по сырой оценке детектора настоящий символ стоит
+  // в хвосте списка (на БАД — шестым), а после подгонки выходит на первое
+  // место. Отбор по структуре идёт после подгонки, а не до неё.
+  const groups = [
+    ...detectCandidatesBySize(frame, sizes, {
+      budgetMs,
+      fit: 'structure',
+      fitTop: 0,
+      deadline: startedAt + totalMs * 0.5,
+    }),
+  ];
+
+  const hypotheses: { size: number; candidate: FittedCandidate }[] = [];
+  for (const [size, candidates] of groups) {
+    for (const candidate of candidates) hypotheses.push({ size, candidate });
   }
+  if (!hypotheses.length) {
+    return {
+      code: null,
+      problems: ['Код не восстановлен: на кадре не нашлось символа, который можно прочитать.'],
+      tried,
+    };
+  }
+
+  // Ранжирование: по известной части кода, а без неё — по структуре.
+  const scored = hypotheses.map((item) => {
+    const { agreement, turn } = agreementOf(frame, item.candidate.corners, item.size, hints);
+    return { ...item, agreement, turn };
+  });
+  scored.sort((a, b) => {
+    if (hints?.gtin) {
+      if (a.agreement !== b.agreement) return b.agreement - a.agreement;
+    }
+    return b.candidate.score - a.candidate.score;
+  });
+
+  const found = tryHypotheses(scored.slice(0, attempts * 2), deadline);
+  if (found) return { code: found, problems: [], tried };
+
   return {
     code: null,
     problems: problems.length

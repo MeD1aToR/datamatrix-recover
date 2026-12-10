@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
+import { detectionStatus } from '../lib/detectStatus';
+import { orientCorners } from '../lib/dmPrefix';
 import { estimateSharpness } from '../lib/preprocess';
 import { isGs1, scannerWasmUrl, type RecoveredResult } from '../lib/scan';
 import { useCameraScanner, type CameraScanner } from '../hooks/useCameraScanner';
@@ -23,6 +25,20 @@ import type { ReadResult } from 'zxing-wasm/reader';
  * размытом снимке структура врёт и лучше всего «совпадает» неверный размер.
  */
 const SYMBOL_SIZES = [36, 32, 26, 22, 16, 40, 44, 48];
+
+/**
+ * Ключ углов и размера символа.
+ *
+ * Отметки починки относятся к конкретной сетке модулей: сменились углы или
+ * размер — отметки больше не про те модули, и их нужно сбросить.
+ */
+function cornersKey(corners: SymbolCorners, size: number): string {
+  return (
+    `${corners.topLeft.x},${corners.topLeft.y},${corners.topRight.x},${corners.topRight.y},` +
+    `${corners.bottomRight.x},${corners.bottomRight.y},` +
+    `${corners.bottomLeft.x},${corners.bottomLeft.y},${size}`
+  );
+}
 
 export interface ScannedCode {
   text: string;
@@ -376,14 +392,12 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       // быть — тогда это предупреждение («код найден, но не читается»), а не
       // ошибка «кода нет»: их различать нужно, чтобы не спутать.
       const failure = answer && answer.kind === 'read' ? answer.failure : null;
-      setPhotoNote(
-        failure
-          ? { text: failure, kind: 'warn' }
-          : {
-              text: 'Код на фото не распознан. Введите GTIN и серийный номер с этикетки — по ним код восстанавливается точно.',
-              kind: 'danger',
-            },
-      );
+      const symbol = answer && answer.kind === 'read' ? answer.symbol : null;
+      const status = detectionStatus({ errors: null, decodeError: failure, symbol });
+      setPhotoNote({
+        text: `${status.title} ${status.advice}`,
+        kind: status.tone === 'danger' ? 'danger' : 'warn',
+      });
       setStep('hints');
     } catch (e) {
       setPhotoNote({
@@ -435,8 +449,19 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       }
       const outcome = answer.outcome;
       if (!outcome.result) {
-        setRecoveryNote(`Восстановить не удалось: ${outcome.problems[0]}`);
+        // Обычное восстановление не справилось. Разбираемся, что с кадром:
+        // символ найден, но не читается — или символа на кадре нет вовсе.
+        // И сразу включаем глубокий поиск: он перебирает варианты сетки и
+        // находит трудночитаемые коды, а ждать отдельного нажатия незачем.
+        const symbol = answer.symbol;
+        const status = detectionStatus({ errors: null, decodeError: null, symbol });
+        const why = outcome.problems.length ? ` Причина: ${outcome.problems[0]}` : '';
+        setRecoveryNote(
+          `${status.title}${why} ${status.advice} ` +
+            'Включаем глубокий поиск — он идёт в отдельном потоке и показывает ход работы.',
+        );
         setStep('deep');
+        deep.start(frame, hints());
         return;
       }
       const recovered = outcome.result;
@@ -675,13 +700,21 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           // он всегда 36×36, и структурная оценка на размытом снимке врёт.
           size = SYMBOL_SIZES[0];
         }
+        // Символ показывается в канонической ориентации: finder-полосы слева и
+        // снизу. На фото символ может быть повёрнут, и тогда модули кода со
+        // сдвигом — отметка попала бы не в то место.
+        const oriented = orientCorners(
+          { data: first.data, width: first.width, height: first.height },
+          manual,
+          size,
+        );
         // Отметки относятся к конкретным углам и размеру: сменились — сброс.
-        const key = `${manual.topLeft.x},${manual.topLeft.y},${manual.topRight.x},${manual.topRight.y},${manual.bottomRight.x},${manual.bottomRight.y},${manual.bottomLeft.x},${manual.bottomLeft.y},${size}`;
+        const key = cornersKey(oriented, size);
         if (repairKeyRef.current !== key) {
           repairKeyRef.current = key;
           setRepairMarks([]);
         }
-        setRepairTarget({ corners: manual, size });
+        setRepairTarget({ corners: oriented, size });
         return;
       }
       // Углов нет: символ ищет детектор — это тоже считается в отдельном потоке.
@@ -701,12 +734,43 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         setRecoveryNote('Символ не найден — укажите его углы вручную, потом почините.');
         return;
       }
-      setRepairTarget({ corners: best.corners, size: best.size });
+      const oriented = orientCorners(
+        { data: first.data, width: first.width, height: first.height },
+        best.corners,
+        best.size,
+      );
+      setRepairTarget({ corners: oriented, size: best.size });
     } catch (e) {
       setRecoveryNote(`Не удалось открыть починку: ${(e as Error).message}`);
     } finally {
       setPreparing(false);
     }
+  };
+
+  /**
+   * Человек выбрал другой размер символа.
+   *
+   * Отметки относятся к конкретной сетке модулей, поэтому при смене размера
+   * они сбрасываются, а ориентация пересчитывается: структура символа при
+   * другом размере читается иначе.
+   */
+  const changeRepairSize = (size: number) => {
+    const first = lastPhotoRef.current ?? cameraFrame;
+    const current = repairTarget;
+    if (!current) return;
+    const oriented = first
+      ? orientCorners(
+          { data: first.data, width: first.width, height: first.height },
+          current.corners,
+          size,
+        )
+      : current.corners;
+    const key = cornersKey(oriented, size);
+    if (repairKeyRef.current !== key) {
+      repairKeyRef.current = key;
+      setRepairMarks([]);
+    }
+    setRepairTarget({ corners: oriented, size });
   };
 
   /** Починка: стереть отмеченные слова и достроить код по контрольным словам. */
@@ -830,6 +894,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           size={repairTarget.size}
           marks={repairMarks}
           onMarksChange={setRepairMarks}
+          onSizeChange={changeRepairSize}
           hints={hints()}
           running={repair.state.running}
           onCancel={() => setRepairTarget(null)}

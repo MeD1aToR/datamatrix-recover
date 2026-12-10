@@ -69,6 +69,8 @@ export interface RepairPlan {
   suspects: number[];
   /** Подозрительность модулей: 0 — уверенно, 1 — совсем не уверенно. */
   risk: Float64Array;
+  /** Модули, в которых сервис не уверен: их и смотрит человек. */
+  doubt: number[];
   /** Слова, отмеченные человеком. */
   marked: number[];
   /** Сколько слов не сошлось при обычном чтении; null — код не читается вовсе. */
@@ -76,6 +78,13 @@ export interface RepairPlan {
   /** Сколько слов можно стереть: столько контрольных слов у символа. */
   erasable: number;
 }
+
+/**
+ * Порог сомнения: модуль, чей уровень ближе к середине, чем на этот порог,
+ * прочитан неуверенно. Такие места приложение подсвечивает жёлтым — там
+ * нужна помощь человека.
+ */
+export const DOUBT_RISK = 0.35;
 
 /** Настройки починки. */
 export interface RepairOptions {
@@ -303,10 +312,16 @@ export function repairPlan(
   const start = paddingStart(candidate.words, si.dataCapacity);
   // Сколько слов не сошлось при обычном чтении: это и есть цена починки.
   const decoded = reedSolomonDecode(candidate.words, si);
+  const risk = moduleRisk(candidate, size);
+  const doubt: number[] = [];
+  for (let i = 0; i < risk.length; i += 1) {
+    if (risk[i] >= DOUBT_RISK) doubt.push(i);
+  }
   return {
     size,
     suspects: rankSuspects(candidate, modules, size, head.length, start, si.dataCapacity),
-    risk: moduleRisk(candidate, size),
+    risk,
+    doubt,
     marked: markedWords(modules, options.marked ?? []),
     errors: decoded ? decoded.errors : null,
     erasable: si.errorCodewords,
@@ -351,6 +366,7 @@ export function repairSymbol(
         size,
         suspects: [],
         risk: new Float64Array(size * size),
+        doubt: [],
         marked: marks,
         errors: null,
         erasable: limit,
@@ -363,6 +379,7 @@ export function repairSymbol(
     size,
     suspects: [],
     risk: new Float64Array(size * size),
+    doubt: [],
     marked: marks,
     errors: null,
     erasable: limit,

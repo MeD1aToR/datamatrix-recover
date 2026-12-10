@@ -13,6 +13,15 @@
 
 import { recoverSymbolReport, type RecoveryReport } from './dmPipeline';
 import { detectCorners, scaleCorners } from './dmPairFrames';
+import { fitCorners, symbolZone, SYMBOL_SIZES_ALL, type SymbolZone } from './dmDetect';
+import { detectSymbol, type SymbolDetection } from './detectStatus';
+import {
+  fitCornersByKnown,
+  prefixAgreement,
+  prefixBits,
+  rotateCorners,
+  structureAgreement,
+} from './dmPrefix';
 import { readableSizes, type Frame, type RecoveryHints, type SymbolCorners } from './dmRecover';
 import { enhanceVariants } from './preprocess';
 import {
@@ -55,6 +64,14 @@ export type RecoverJob =
   /** Восстановить код по указанным углам. */
   | (RecoverFrameJob & { kind: 'corners'; corners: SymbolCorners })
   /**
+   * Найти зону кадра, где стоит символ.
+   *
+   * Зона нужна ручной разметке углов: показывать человеку весь снимок
+   * неудобно — код занимает на нём малую часть, и кликать по его углам
+   * приходится приглядываясь.
+   */
+  | (RecoverFrameJob & { kind: 'zone' })
+  /**
    * Размеры символа, при которых код читается.
    *
    * Углы кадра можно не задавать — тогда символ ищется самим детектором:
@@ -88,9 +105,10 @@ export interface ReadSummary {
 
 /** Результат задания. */
 export type RecoverResult =
-  | { kind: 'read'; found: ReadSummary | null; failure: string | null }
-  | { kind: 'hints'; outcome: RecoveryOutcome }
+  | { kind: 'read'; found: ReadSummary | null; failure: string | null; symbol: SymbolDetection | null }
+  | { kind: 'hints'; outcome: RecoveryOutcome; symbol: SymbolDetection | null }
   | { kind: 'corners'; report: RecoveryReport }
+  | { kind: 'zone'; zone: SymbolZone }
   | { kind: 'sizes'; sizes: number[][] }
   | { kind: 'pairPrep'; hypotheses: SymbolHypothesis[]; readable: number[] };
 
@@ -141,13 +159,77 @@ async function readFrame(frame: RecoverFrame): Promise<RecoverResult> {
             error: null,
           },
           failure: null,
+          symbol: null,
         };
       }
       const failed = results.find((result) => result.error);
       if (failed) failure = decodeErrorHint(failed) ?? failure;
     }
   }
-  return { kind: 'read', found: null, failure };
+  // Код не прочитан. Выясняем, есть ли символ на кадре: от этого зависит
+  // сообщение — «символ найден, но код не читается» или «кода на кадре нет».
+  // Бюджет ограничен: ждать десять секунд ради уточнения сообщения незачем.
+  const symbol = detectSymbol(toFrame(frame), undefined, { budgetMs: 1200, totalMs: 4000 });
+  return { kind: 'read', found: null, failure, symbol };
+}
+
+/**
+ * Читает символ по указанным углам.
+ *
+ * Человек ставит точки так, как видит: углы могут быть промахнуты, а начать он
+ * мог с любого угла — символ на фото при этом повёрнут, и сетка не совпадает со
+ * структурой. Поэтому работа идёт в три шага:
+ *
+ * 1. **поворот и размер** — по совпадению с известной частью кода и со структурой
+ *    символа; проверяются все четыре поворота и все квадратные размеры, и
+ *    выигрывает тот, где сходятся оба признака;
+ * 2. **доводка геометрии** — по структуре символа и по известной части кода:
+ *    углы человека задают лишь примерное положение, а модули должны лежать
+ *    точно;
+ * 3. **чтение** — по найденному размеру, без перебора остальных.
+ *
+ * Если и это не дало кода, читается как есть, по всем размерам, — так ведёт
+ * себя приложение и раньше.
+ */
+function recoverByCorners(
+  frame: Frame,
+  corners: SymbolCorners,
+  hints?: RecoveryHints,
+): RecoveryReport {
+  // 1. Поворот и размер.
+  let best: { size: number; corners: SymbolCorners; score: number } | null = null;
+  for (const size of SYMBOL_SIZES_ALL) {
+    const bits = hints?.gtin ? prefixBits(size, hints) : [];
+    for (let turn = 0; turn < 4; turn += 1) {
+      const turned = rotateCorners(corners, turn);
+      // Известная часть кода — самый верный признак, структура — запасной:
+      // на размытом снимке содержимое не читается, зато виден finder-шаблон.
+      const prefix = bits.length ? Math.max(0, prefixAgreement(frame, turned, size, bits)) : 0;
+      const score = prefix + structureAgreement(frame, turned, size);
+      if (!best || score > best.score) best = { size, corners: turned, score };
+    }
+  }
+  if (!best) return recoverSymbolReport(frame, corners, hints);
+
+  // 2. Доводка геометрии.
+  const geometries: SymbolCorners[] = [
+    fitCorners(frame, { corners: best.corners, size: best.size, score: best.score }).corners,
+  ];
+  if (hints?.gtin) {
+    geometries.push(fitCornersByKnown(frame, best.corners, best.size, hints).corners);
+  }
+
+  let problems: string[] = [];
+  for (const geometry of geometries) {
+    const report = recoverSymbolReport(frame, geometry, hints, [best.size]);
+    if (report.code) return report;
+    if (report.problems.length && !problems.length) problems = report.problems;
+  }
+
+  // 3. Запасной путь: как есть, по всем размерам.
+  const fallback = recoverSymbolReport(frame, corners, hints);
+  if (fallback.code) return fallback;
+  return { code: null, problems: [...problems, ...fallback.problems] };
 }
 
 /**
@@ -212,12 +294,21 @@ export async function runRecoverJob(job: RecoverJob): Promise<RecoverResult> {
       return readFrame(job);
     case 'hints': {
       const outcome = await recoverDataMatrix(toImageData(job), job.hints);
-      return { kind: 'hints', outcome };
+      // Код не восстановился: выясняем, найден ли символ на кадре. По
+      // известной части кода символ подтверждается даже при сильных
+      // повреждениях — и тогда сообщение будет честным: символ есть, код
+      // не читается.
+      const symbol = outcome.result
+        ? null
+        : detectSymbol(toFrame(job), job.hints, { budgetMs: 1200, totalMs: 4000 });
+      return { kind: 'hints', outcome, symbol };
     }
     case 'corners': {
-      const report = recoverSymbolReport(toFrame(job), job.corners, job.hints);
+      const report = recoverByCorners(toFrame(job), job.corners, job.hints);
       return { kind: 'corners', report };
     }
+    case 'zone':
+      return { kind: 'zone', zone: symbolZone(toFrame(job)) };
     case 'sizes': {
       const sizes = job.frames.map((frame) => {
         const corners =

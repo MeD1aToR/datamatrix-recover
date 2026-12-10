@@ -315,10 +315,20 @@ export interface GridCandidate {
   score: number;
 }
 
-/** Собирает варианты сетки: по каждому размеру лучшие сдвиги. */
-export function collectCandidates(frame: Frame, corners: SymbolCorners): GridCandidate[] {
+/**
+ * Собирает варианты сетки: по каждому размеру лучшие сдвиги.
+ *
+ * sizes — какие размеры символа проверять. Когда размер уже известен (символ
+ * найден детектором), перебор всех остальных пуст: он в разы дороже и
+ * результата не даёт.
+ */
+export function collectCandidates(
+  frame: Frame,
+  corners: SymbolCorners,
+  sizes: number[] = SIZES,
+): GridCandidate[] {
   const candidates: GridCandidate[] = [];
-  for (const size of SIZES) {
+  for (const size of sizes) {
     const si = bySize(size);
     const win = windowRadius(corners, size);
     const found: GridCandidate[] = [];

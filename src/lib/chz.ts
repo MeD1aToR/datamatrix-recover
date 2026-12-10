@@ -20,6 +20,53 @@ const GS_ALIASES = /[\u241F\uFFFD]/g;
 /** Сколько миллисекунд в сутках. */
 const DAY_MS = 86_400_000;
 
+/**
+ * Карточка товара: БАДы и спортивное питание.
+ *
+ * Для этой группы «Честный знак» отдаёт отдельную карточку: что за товар, кто
+ * его изготовил, какой бренд, на какой срок и в какой группе он числится.
+ */
+export interface BioCard {
+  /** Название товара. */
+  name?: string;
+  /** Бренд. */
+  brand?: string;
+  /** Изготовитель. */
+  producer?: string;
+  /** ИНН изготовителя. */
+  producerInn?: string;
+  /** Форма выпуска: «Батончик по 30 г». */
+  releaseForm?: string;
+  /** Условия хранения. */
+  storageConditions?: string;
+  /** Срок годности, ISO-строка. */
+  expirationDate?: string;
+  /** Дата изготовления, ISO-строка. */
+  producedDate?: string;
+  /** Свидетельство о государственной регистрации. */
+  certNumber?: string;
+  /** Код ТНВЭД. */
+  tnvd?: string;
+  /** Товарная группа из национального каталога. */
+  catalogCategory?: string;
+  /** Состояние карточки в системе: RETIRED и другие. */
+  status?: string;
+  /** Причина вывода из оборота: RETAIL и другие. */
+  withdrawReason?: string;
+}
+
+/** Точка продажи: где по этому коду товар продали. */
+export interface SalePoint {
+  /** Название точки. */
+  storeName?: string;
+  /** Юридическое лицо. */
+  legalEntity?: string;
+  /** Адрес точки. */
+  address?: string;
+  /** Дата чека, ISO-строка. */
+  receiptDate?: string;
+}
+
 /** Что вернул «Честный знак». */
 export interface ChzResult {
   /** Код найден в системе маркировки. */
@@ -81,6 +128,10 @@ export interface ChzResult {
   ftg?: string;
   /** ATC-коды с наименованиями: «A05AX — желчегонное». */
   atc?: string[];
+  /** Карточка товара: БАДы и спортивное питание. */
+  bio?: BioCard;
+  /** Точка продажи. */
+  salePoint?: SalePoint;
 }
 
 /** Итог проверки: что показать и каким тоном. */
@@ -95,6 +146,8 @@ export interface ChzVerdict {
   advice: string;
   /** Ответ сервиса дословно: сервер пишет по-английски, поэтому это отдельная строка. */
   detail?: string;
+  /** Примечание о структуре кода: у БАД она нестандартная, и это не ошибка. */
+  note?: string;
 }
 
 /** Адрес сервиса проверки из сборки. */
@@ -120,6 +173,67 @@ function str(value: unknown): string | undefined {
 /** Числовое поле ответа. */
 function num(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/** Метка времени в ISO-формате: сервер присылает миллисекунды. */
+function stamp(value: unknown): string | undefined {
+  const ms = num(value);
+  return ms === undefined ? undefined : new Date(ms).toISOString();
+}
+
+/**
+ * Карточка товара БАД.
+ *
+ * Сервер отдаёт её отдельным объектом `bioData`; часть полей лежит в
+ * `productProperty`, часть — в `codeData`. Пустые поля в карточку не идут:
+ * в интерфейсе показывается только то, что сервер действительно знает.
+ */
+function parseBioCard(data: Record<string, unknown>): BioCard | undefined {
+  const bio = data.bioData as Record<string, unknown> | undefined;
+  if (!bio) return undefined;
+  const props = (bio.productProperty ?? {}) as Record<string, unknown>;
+  const cert = (bio.certDoc ?? {}) as Record<string, unknown>;
+  const cisInfo = (bio.cisInfo ?? {}) as Record<string, unknown>;
+  const catalog = Array.isArray(data.catalogData)
+    ? (data.catalogData[0] as Record<string, unknown> | undefined)
+    : undefined;
+  const categories = Array.isArray(catalog?.categories)
+    ? (catalog?.categories as Record<string, unknown>[])
+    : [];
+  const card: BioCard = {
+    name: str(bio.name) ?? str(bio.productName),
+    brand: str(bio.brand) ?? str(catalog?.brand_name),
+    producer: str(bio.producerName) ?? str(bio.manufacturerName) ?? str(catalog?.producer_name),
+    producerInn: str(bio.manufacturerInn) ?? str(catalog?.producer_inn),
+    releaseForm: str(props.releaseForm),
+    storageConditions: str(props.storageConditions),
+    expirationDate: str(bio.expirationDate),
+    producedDate: stamp(bio.producedDate),
+    certNumber: str(cert.number),
+    tnvd: str(bio.tnvd),
+    status: str(bio.status),
+    withdrawReason: str(cisInfo.withdrawReason),
+  };
+  // Товарная группа из национального каталога: она длиннее и понятнее, чем
+  // код ТНВЭД.
+  const category = categories.find((item) => str(item.cat_name));
+  if (category) card.catalogCategory = str(category.cat_name);
+  return card;
+}
+
+/** Точка продажи: где по коду товар продали. */
+function parseSalePoint(data: Record<string, unknown>): SalePoint | undefined {
+  const sale = data.salePointData as Record<string, unknown> | undefined;
+  if (!sale) return undefined;
+  const point: SalePoint = {
+    storeName: str(sale.storeName),
+    legalEntity: str(sale.legalEntity),
+    address: str(sale.address),
+  };
+  const bio = data.bioData as Record<string, unknown> | undefined;
+  const cisInfo = (bio?.cisInfo ?? {}) as Record<string, unknown>;
+  point.receiptDate = stamp(cisInfo.receiptDate);
+  return point;
 }
 
 /** Проверяет код маркировки. Бросает Error с понятным текстом. */
@@ -211,6 +325,8 @@ export function parseChzResponse(data: Record<string, unknown>): ChzResult {
         return code && name ? `${code} — ${name}` : (code ?? name)!;
       })
       .filter((item): item is string => !!item),
+    bio: parseBioCard(data),
+    salePoint: parseSalePoint(data),
   };
 }
 
@@ -252,6 +368,12 @@ function serverDetail(result: ChzResult): string | undefined {
 export function chzVerdict(result: ChzResult): ChzVerdict {
   const status = result.statusV2 || result.status;
   const detail = serverDetail(result);
+  // Структура кода у БАД нестандартная: подпись короткая (93) вместо полной
+  // (91)/(92). Это не ошибка чтения, и говорить о ней надо прямо.
+  const note =
+    result.warning === 'wrong_structure'
+      ? 'Структура кода нестандартная: у БАД подпись короткая (93) вместо полной (92) — так «Честный знак» маркирует эту группу.'
+      : undefined;
 
   // Кода нет в системе: либо мусорный серийник, либо код не разобран.
   if (!result.codeFounded || status === 'not_found_dm' || status === 'not_found') {
@@ -263,6 +385,7 @@ export function chzVerdict(result: ChzResult): ChzVerdict {
         lead: 'Система маркировки не смогла разобрать код: содержимое повреждено или собрано неверно.',
         advice: 'такой код проверку не проходит — пересчитайте содержимое и попробуйте снова.',
         detail,
+        note,
       };
     }
     return {
@@ -271,6 +394,7 @@ export function chzVerdict(result: ChzResult): ChzVerdict {
       lead: 'Система маркировки не нашла этот код.',
       advice: 'проверьте, что код считан целиком: в «Честном знаке» код ищут по полному содержимому.',
       detail,
+      note,
     };
   }
 
@@ -283,6 +407,25 @@ export function chzVerdict(result: ChzResult): ChzVerdict {
         'Код в системе есть, но криптографическая подпись не подтвердилась: содержимое изменено или собрано неверно.',
       advice: 'сверьте содержимое с этикеткой: подпись (92) не подтверждается — код подделан или собран неверно.',
       detail,
+      note,
+    };
+  }
+
+  // Код продан с чеком: товар уже у покупателя, повторное использование кода
+  // невозможно. Так отвечает сервер по БАД, у которых подпись короткая.
+  if (status === 'item_sold_receipt') {
+    const retired = result.outerStatus === 'RETIRED';
+    return {
+      tone: 'ok',
+      title: retired ? 'Код подлинный, продан и выведен из оборота' : 'Код подлинный, продан с чеком',
+      lead: retired
+        ? 'Код есть в «Честном знаке», криптоподпись верна. Товар продан с чеком и выведен из оборота.'
+        : 'Код есть в «Честном знаке», криптоподпись верна. Товар уже продан — чек выбит.',
+      advice: retired
+        ? 'по этому коду товар уже продан и снят с оборота: повторно его продать нельзя.'
+        : 'если товар у вас, а чек не выдавали — обратитесь в магазин: код уже использован.',
+      detail,
+      note,
     };
   }
 
@@ -293,6 +436,20 @@ export function chzVerdict(result: ChzResult): ChzVerdict {
       title: 'Ошибка ОФД',
       lead: 'Код подлинный, но при обращении к ОФД произошла ошибка — оборот по коду сейчас не проходит.',
       advice: 'дождитесь, пока оператор ОФД обработает код, или обратитесь в поддержку МДЛП.',
+      detail,
+      note,
+    };
+  }
+
+  // Код подлинный, но выведен из оборота: товар уже продан или снят.
+  if (result.outerStatus === 'RETIRED') {
+    return {
+      tone: 'warn',
+      title: 'Код подлинный, выведен из оборота',
+      lead: 'Код есть в «Честном знаке», криптоподпись верна, но код выведен из оборота.',
+      advice: 'товар по этому коду уже снят с оборота — продавать его второй раз нельзя.',
+      detail,
+      note,
     };
   }
 
@@ -304,6 +461,8 @@ export function chzVerdict(result: ChzResult): ChzVerdict {
       title: 'Срок годности истёк',
       lead: 'Код подлинный, но срок годности товара истёк.',
       advice: 'товар с истёкшим сроком годности в оборот не выпускается.',
+      detail,
+      note,
     };
   }
 
@@ -314,6 +473,8 @@ export function chzVerdict(result: ChzResult): ChzVerdict {
       lead: 'Код есть в «Честном знаке», криптоподпись верна, код в обороте.',
       advice:
         'статус и путь кода лекарства смотрите в личном кабинете МДЛП: лекарства маркируют там.',
+      detail,
+      note,
     };
   }
 
@@ -323,6 +484,8 @@ export function chzVerdict(result: ChzResult): ChzVerdict {
       title: 'Код подлинный',
       lead: 'Код есть в «Честном знаке», криптоподпись верна. Статуса оборота в ответе нет.',
       advice: 'статус и путь кода лекарства смотрите в личном кабинете МДЛП: лекарства маркируют там.',
+      detail,
+      note,
     };
   }
 
@@ -331,5 +494,7 @@ export function chzVerdict(result: ChzResult): ChzVerdict {
     title: 'Статус неизвестен',
     lead: 'Система маркировки ответила неожиданным статусом.',
     advice: 'повторите проверку позже или сверьте код с этикеткой.',
+    detail,
+    note,
   };
 }

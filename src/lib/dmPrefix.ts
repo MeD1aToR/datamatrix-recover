@@ -193,6 +193,31 @@ export function rotateCorners(corners: SymbolCorners, turns: number): SymbolCorn
   return out;
 }
 
+/**
+ * Приводит символ к канонической ориентации.
+ *
+ * В коде маркировки finder-шаблон (сплошные полосы) стоит слева и снизу, а
+ * чередующиеся гребёнки — сверху и справа. Снимок может быть повёрнут, и тогда
+ * сетка не совпадает со структурой: код не читается вовсе, а починка смотрит
+ * не туда.
+ *
+ * Поворот выбирается по структуре символа: у настоящей ориентации она
+ * совпадает лучше всего.
+ */
+export function orientCorners(frame: Frame, corners: SymbolCorners, size: number): SymbolCorners {
+  let best = corners;
+  let bestScore = -Infinity;
+  for (let turns = 0; turns < 4; turns += 1) {
+    const turned = rotateCorners(corners, turns);
+    const score = structureAgreement(frame, turned, size);
+    if (score > bestScore) {
+      bestScore = score;
+      best = turned;
+    }
+  }
+  return best;
+}
+
 /** Суммарное совпадение для одного поворота: известная часть кода + структура. */
 function agreementAt(
   frame: Frame,
