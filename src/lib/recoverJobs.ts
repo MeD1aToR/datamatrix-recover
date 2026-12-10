@@ -14,6 +14,7 @@
 import { recoverSymbolReport, type RecoveryReport } from './dmPipeline';
 import { detectCorners, scaleCorners } from './dmPairFrames';
 import { fitCorners, symbolZone, SYMBOL_SIZES_ALL, type SymbolZone } from './dmDetect';
+import { adaptFrame } from './dmFrame';
 import { detectSymbol, type SymbolDetection } from './detectStatus';
 import {
   fitCornersByKnown,
@@ -221,7 +222,10 @@ function recoverByCorners(
 
   let problems: string[] = [];
   for (const geometry of geometries) {
-    const report = recoverSymbolReport(frame, geometry, hints, [best.size]);
+    // Рабочий кадр: символ выпрямляется и увеличивается — на нём код читается
+    // там, где на сыром снимке не читался.
+    const working = adaptFrame(frame, geometry, best.size);
+    const report = recoverSymbolReport(working.frame, working.corners, hints, [best.size]);
     if (report.code) return report;
     if (report.problems.length && !problems.length) problems = report.problems;
   }

@@ -20,6 +20,7 @@
  */
 
 import { detectCandidatesBySize, fitCorners, SIZE_PRIORITY, type FittedCandidate } from './dmDetect';
+import { adaptFrame } from './dmFrame';
 import { fitCornersByKnown, prefixAgreement, prefixBits, rotateCorners } from './dmPrefix';
 import {
   calibratePhase,
@@ -390,8 +391,12 @@ export function recoverFromDetector(
         geometries.push(fitCornersByKnown(frame, turned, item.size, hints).corners);
       }
       for (const corners of geometries) {
+        // Рабочий кадр: символ выпрямляется и увеличивается. На выпрямленном
+        // кадре модуль крупный, сетка встаёт точнее, и код читается там, где на
+        // сыром снимке он не читался вовсе.
+        const working = adaptFrame(frame, corners, item.size);
         // Размер известен: перебор остальных размеров не нужен.
-        const report = recoverSymbolReport(frame, corners, hints, [item.size]);
+        const report = recoverSymbolReport(working.frame, working.corners, hints, [item.size]);
         if (report.code) return report.code;
         if (report.problems.length && !problems.length) problems.push(...report.problems);
       }

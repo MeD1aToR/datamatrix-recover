@@ -37,6 +37,8 @@ interface SymbolRepairPickerProps {
   corners: SymbolCorners;
   /** Размер символа в модулях. */
   size: number;
+  /** Сколько пикселей на модуль в кадре: кадр уже выпрямлен и увеличен. */
+  modulePx?: number;
   /** Отмеченные модули. */
   marks: ModuleRef[];
   /** Отметка изменилась. */
@@ -93,6 +95,7 @@ export default function SymbolRepairPicker({
   frame,
   corners,
   size,
+  modulePx: modulePxProp,
   marks,
   onMarksChange,
   onSizeChange,
@@ -111,10 +114,10 @@ export default function SymbolRepairPicker({
         { data: frame.data, width: frame.width, height: frame.height },
         corners,
         size,
-        { hints },
+        { hints, marked: marks },
       ),
     );
-  }, [frame, corners, size, hints]);
+  }, [frame, corners, size, hints, marks]);
 
   /** Длина края символа на снимке в пикселях — по двум соседним сторонам. */
   const edgePx = useMemo(() => {
@@ -131,10 +134,13 @@ export default function SymbolRepairPicker({
 
   /** Сколько пикселей занимает модуль на показе. */
   const modulePx = useMemo(() => {
+    // Кадр уже выпрямлен и увеличен: модуль на нём ровно такой, и увеличивать
+    // его второй раз незачем — картинка станет мыльной.
+    if (modulePxProp) return modulePxProp;
     const onPhoto = edgePx / size;
     const enlarged = Math.round(onPhoto * MODULE_ENLARGEMENT);
     return Math.max(MODULE_PX_MIN, Math.min(MODULE_PX_MAX, enlarged));
-  }, [edgePx, size]);
+  }, [edgePx, size, modulePxProp]);
 
   /** Сторона холста: символ показан квадратом, как его и читают. */
   const canvasSize = useMemo(() => size * modulePx, [size, modulePx]);
@@ -280,10 +286,18 @@ export default function SymbolRepairPicker({
   const markedWords = wordsForModules(size, marks);
   /** Сколько слов можно стереть: столько контрольных слов у символа. */
   const erasable = plan?.erasable ?? bySize(size).errorCodewords;
+  /**
+   * Слова с известным значением: их не стирают, а заполняют введёнными GTIN
+   * и SN, поэтому в предел стирания они не входят.
+   */
+  const knownMarked = plan?.knownMarked ?? [];
+  const erasedWords = markedWords.filter((word) => !knownMarked.includes(word));
   /** Превышен ли предел стираний. */
-  const overLimit = markedWords.length > erasable;
+  const overLimit = erasedWords.length > erasable;
   /** Сколько слов не сошлось при обычном чтении; null — код не читается вовсе. */
   const readErrors = plan?.errors ?? null;
+  /** Есть ли введённые значения кода: без них слова с известным значением не вычислить. */
+  const hasKnown = (plan?.knownWords.length ?? 0) > 0;
 
   /**
    * Отметить подозрительные слова: стереть их все разом.
@@ -294,7 +308,7 @@ export default function SymbolRepairPicker({
   const markSuspects = useCallback(() => {
     if (!plan) return;
     const modules = wordModulesOf(bySize(size));
-    const room = Math.max(0, erasable - markedWords.length);
+    const room = Math.max(0, erasable - erasedWords.length);
     const merged = [...marks];
     const seen = new Set(marks.map(([row, col]) => `${row},${col}`));
     for (const word of plan.suspects.slice(0, room)) {
@@ -306,7 +320,7 @@ export default function SymbolRepairPicker({
       }
     }
     onMarksChange(merged);
-  }, [erasable, markedWords.length, marks, onMarksChange, plan, size]);
+  }, [erasable, erasedWords.length, marks, onMarksChange, plan, size]);
 
   return (
     <div style={{ marginTop: 12 }}>
@@ -316,6 +330,13 @@ export default function SymbolRepairPicker({
         зелёными (ярче), и приложение сотрёт слова, к которым они относятся, а код достроит по
         контрольным словам. Зелёным (слабо) отмечены модули, которые сервис прочитал уверенно —
         их трогать не нужно. Символ показан в правильной ориентации: finder-полосы слева и снизу.
+        {hasKnown && (
+          <div className="hint">
+            Слова, где значение известно из введённых GTIN и SN, тоже показаны зелёным: там
+            сомнений нет, приложение подставит введённое значение. Если отметка попала в такое
+            слово, оно будет заполнено, а не стёрто, и в предел стирания не входит.
+          </div>
+        )}
       </div>
       <div className="field" style={{ marginTop: 10 }}>
         <span>Размер символа</span>
@@ -350,8 +371,11 @@ export default function SymbolRepairPicker({
         }}
       />
       <div className="hint" style={{ marginTop: 6 }}>
-        Отмечено модулей: {marks.length}, слов: {markedWords.length}. Предел
-        Reed-Solomon — {erasable} слова, больше стереть нельзя.
+        Отмечено модулей: {marks.length}, слов: {markedWords.length}
+        {knownMarked.length > 0
+          ? ` (из них ${knownMarked.length} с известным значением — их приложение заполнит, а не сотрёт)`
+          : ''}
+        . Предел Reed-Solomon — {erasable} слова, больше стереть нельзя.
         {plan && plan.suspects.length > 0 && ` Подозрительных слов всего: ${plan.suspects.length}.`}
         {readErrors !== null
           ? ` Обычное чтение Reed-Solomon даёт ${readErrors} неверных слов.`
@@ -359,7 +383,7 @@ export default function SymbolRepairPicker({
       </div>
       {overLimit && (
         <div className="notice warn" style={{ marginTop: 8 }}>
-          Отмечено {markedWords.length} слов, а стереть можно {erasable}. Уберите
+          Отмечено {erasedWords.length} слов, а стереть можно {erasable}. Уберите
           лишние отметки — иначе починка не запустится.
         </div>
       )}

@@ -15,6 +15,8 @@ import {
   recoverSymbolReport,
   type RecoveryHints,
 } from './dmPipeline';
+import { adaptFrame } from './dmFrame';
+import { SIZE_PRIORITY } from './dmDetect';
 import { bySize, type SymbolInfo } from './dm';
 import { detectCandidatesBySize } from './dmDetect';
 import {
@@ -178,6 +180,11 @@ export interface RecoveryOutcome {
  *
  * zxing не прочитал код, но показал, где он стоит — с этого места мы снимаем
  * матрицу сами и правим ошибки Reed-Solomon.
+ *
+ * Сначала читаем по найденному положению как есть. Если не вышло, готовим
+ * рабочий кадр: символ выпрямляется по перспективе и увеличивается. На нём
+ * модуль крупный, сетка встаёт ровно, и код читается там, где на сыром
+ * снимке он не читался вовсе.
  */
 export async function recoverFromPositions(
   positions: { position: SymbolCorners; imageData: ImageData }[],
@@ -203,6 +210,26 @@ export async function recoverFromPositions(
       return { result, problems: [] };
     }
     if (recovered.problems.length && !problems.length) problems.push(...recovered.problems);
+
+    // Рабочий кадр по найденному положению: перебираем размеры, для каждого
+    // свой кадр — модуль в нём разный. Размеров много, а кадр строится для
+    // каждого, поэтому берутся самые частые: 36×36 у МДЛП, 32×32 у лекарств,
+    // 22×22 у БАД.
+    for (const size of SIZE_PRIORITY.slice(0, 8)) {
+      const working = adaptFrame(frame, item.position, size);
+      const adapted = recoverSymbolReport(working.frame, working.corners, hints, [size]);
+      if (adapted.code) {
+        const result: RecoveredResult = {
+          text: adapted.code.text,
+          gs1: adapted.code.gs1,
+          mode: adapted.code.mode,
+          errors: adapted.code.errors,
+          size: adapted.code.size,
+          confirmed: adapted.code.confirmed,
+        };
+        return { result, problems: [] };
+      }
+    }
   }
   return { result: null, problems };
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
+import { adaptFrame } from '../lib/dmFrame';
 import { detectionStatus } from '../lib/detectStatus';
 import { orientCorners } from '../lib/dmPrefix';
 import { estimateSharpness } from '../lib/preprocess';
@@ -38,6 +39,31 @@ function cornersKey(corners: SymbolCorners, size: number): string {
     `${corners.bottomRight.x},${corners.bottomRight.y},` +
     `${corners.bottomLeft.x},${corners.bottomLeft.y},${size}`
   );
+}
+
+/**
+ * Рабочий кадр по указанному положению символа.
+ *
+ * Снимок — это вся этикетка, а код занимает на ней малую часть: на таком
+ * масштабе сетка ложится неточно и модули читаются с ошибкой. Поэтому символ
+ * выпрямляется по перспективе и увеличивается, а дальше приложение работает
+ * уже с ним: модуль крупный, сетка встаёт ровно.
+ */
+function workingFrame(
+  frame: ImageData,
+  corners: SymbolCorners,
+  size: number,
+): { frame: ImageData; corners: SymbolCorners; modulePx: number } {
+  const adapted = adaptFrame(
+    { data: frame.data, width: frame.width, height: frame.height },
+    corners,
+    size,
+  );
+  return {
+    frame: new ImageData(adapted.frame.data, adapted.frame.width, adapted.frame.height),
+    corners: adapted.corners,
+    modulePx: adapted.modulePx,
+  };
 }
 
 export interface ScannedCode {
@@ -230,6 +256,12 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   const [repairTarget, setRepairTarget] = useState<{
     corners: SymbolCorners;
     size: number;
+    /** Рабочий кадр: символ выпрямлен и увеличен. */
+    frame: ImageData;
+    /** Сколько пикселей на модуль в рабочем кадре. */
+    modulePx: number;
+    /** Углы символа на исходном снимке — по ним кадр собирается заново. */
+    source: SymbolCorners;
   } | null>(null);
   /**
    * Отмеченные при починке модули.
@@ -708,13 +740,22 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           manual,
           size,
         );
+        // Рабочий кадр: символ выпрямляется по указанным углам и увеличивается.
+        // Дальше вся починка идёт на нём — модуль крупный, сетка встаёт точнее.
+        const working = workingFrame(first, oriented, size);
         // Отметки относятся к конкретным углам и размеру: сменились — сброс.
-        const key = cornersKey(oriented, size);
+        const key = cornersKey(working.corners, size);
         if (repairKeyRef.current !== key) {
           repairKeyRef.current = key;
           setRepairMarks([]);
         }
-        setRepairTarget({ corners: oriented, size });
+        setRepairTarget({
+          corners: working.corners,
+          size,
+          frame: working.frame,
+          modulePx: working.modulePx,
+          source: oriented,
+        });
         return;
       }
       // Углов нет: символ ищет детектор — это тоже считается в отдельном потоке.
@@ -739,7 +780,15 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         best.corners,
         best.size,
       );
-      setRepairTarget({ corners: oriented, size: best.size });
+      // Символ найден сервисом: рабочий кадр готовится по его положению.
+      const working = workingFrame(first, oriented, best.size);
+      setRepairTarget({
+        corners: working.corners,
+        size: best.size,
+        frame: working.frame,
+        modulePx: working.modulePx,
+        source: oriented,
+      });
     } catch (e) {
       setRecoveryNote(`Не удалось открыть починку: ${(e as Error).message}`);
     } finally {
@@ -752,35 +801,42 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
    *
    * Отметки относятся к конкретной сетке модулей, поэтому при смене размера
    * они сбрасываются, а ориентация пересчитывается: структура символа при
-   * другом размере читается иначе.
+   * другом размере читается иначе. Рабочий кадр собирается заново — с новым
+   * размером модуль на нём другой.
    */
   const changeRepairSize = (size: number) => {
     const first = lastPhotoRef.current ?? cameraFrame;
     const current = repairTarget;
-    if (!current) return;
-    const oriented = first
-      ? orientCorners(
-          { data: first.data, width: first.width, height: first.height },
-          current.corners,
-          size,
-        )
-      : current.corners;
-    const key = cornersKey(oriented, size);
+    if (!current || !first) return;
+    // Ориентация считается по исходному снимку: углы рабочего кадра — это уже
+    // выпрямленный квад, по нему поворот не определить.
+    const oriented = orientCorners(
+      { data: first.data, width: first.width, height: first.height },
+      current.source,
+      size,
+    );
+    const working = workingFrame(first, oriented, size);
+    const key = cornersKey(working.corners, size);
     if (repairKeyRef.current !== key) {
       repairKeyRef.current = key;
       setRepairMarks([]);
     }
-    setRepairTarget({ corners: oriented, size });
+    setRepairTarget({
+      corners: working.corners,
+      size,
+      frame: working.frame,
+      modulePx: working.modulePx,
+      source: oriented,
+    });
   };
 
   /** Починка: стереть отмеченные слова и достроить код по контрольным словам. */
   const runRepair = (marks: ModuleRef[]) => {
-    const first = lastPhotoRef.current ?? cameraFrame;
-    if (!first || !repairTarget) return;
+    if (!repairTarget) return;
     // Разметку не закрываем: если починка не сойдётся, отметки останутся на
     // месте, и их можно будет поправить или повторить.
     setRecoveryNote('Починка идёт в отдельном потоке…');
-    repair.start(first, repairTarget.corners, repairTarget.size, marks, hints());
+    repair.start(repairTarget.frame, repairTarget.corners, repairTarget.size, marks, hints());
   };
 
   /** Начать заново: другой кадр, другой код. */
@@ -887,11 +943,12 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           Починить вручную
         </BusyButton>
       </div>
-      {repairTarget && (lastPhotoRef.current ?? cameraFrame) && (
+      {repairTarget && (
         <SymbolRepairPicker
-          frame={lastPhotoRef.current ?? cameraFrame!}
+          frame={repairTarget.frame}
           corners={repairTarget.corners}
           size={repairTarget.size}
+          modulePx={repairTarget.modulePx}
           marks={repairMarks}
           onMarksChange={setRepairMarks}
           onSizeChange={changeRepairSize}

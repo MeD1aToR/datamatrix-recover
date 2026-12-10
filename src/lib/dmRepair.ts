@@ -73,6 +73,17 @@ export interface RepairPlan {
   doubt: number[];
   /** Слова, отмеченные человеком. */
   marked: number[];
+  /**
+   * Модули, значение которых известно из введённых GTIN и SN.
+   *
+   * Их не нужно разглядывать на снимке: значение и так известно, и сомнения
+   * там нет — приложение подставит введённое.
+   */
+  known: number[];
+  /** Слова с известным значением: их заполняют, а не стирают. */
+  knownWords: number[];
+  /** Отмеченные человеком слова с известным значением. */
+  knownMarked: number[];
   /** Сколько слов не сошлось при обычном чтении; null — код не читается вовсе. */
   errors: number | null;
   /** Сколько слов можно стереть: столько контрольных слов у символа. */
@@ -292,6 +303,40 @@ function markedWords(modules: [number, number][][], marks: ModuleRef[]): number[
 }
 
 /**
+ * Известная часть кода — слова, значение которых известно.
+ *
+ * Берётся самый длинный вариант состава: в код маркировки входят GTIN и
+ * серийный номер с этикетки, и их приложение знает наверняка. Эти слова не
+ * стираются — в них подставляется известное значение.
+ */
+export function knownHead(hints?: RecoveryHints): number[] {
+  if (!hints?.gtin) return [];
+  return [...knownPrefixVariants(hints)].sort((a, b) => b.length - a.length)[0];
+}
+
+/**
+ * Модули слов с известным значением.
+ *
+ * Это те места, где сомнений нет: значение известно из введённых GTIN и SN,
+ * и разглядывать их на снимке незачем.
+ */
+export function knownModulesOf(size: number, head: number[]): number[] {
+  const modules = wordModulesOf(bySize(size));
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (let w = 0; w < head.length; w += 1) {
+    for (const [row, col] of modules[w] ?? []) {
+      const index = row * size + col;
+      if (!seen.has(index)) {
+        seen.add(index);
+        out.push(index);
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * План починки: подозрительные слова и слова, отмеченные человеком.
  *
  * Слово считается отмеченным, если отмечен любой его модуль: стирается слово
@@ -306,23 +351,30 @@ export function repairPlan(
   const si = bySize(size);
   const modules = wordModulesOf(si);
   const candidate = repairReadOnce(frame, corners, size, options.hints);
-  const head = options.hints?.gtin
-    ? [...knownPrefixVariants(options.hints)].sort((a, b) => b.length - a.length)[0]
-    : [];
+  const head = knownHead(options.hints);
   const start = paddingStart(candidate.words, si.dataCapacity);
   // Сколько слов не сошлось при обычном чтении: это и есть цена починки.
   const decoded = reedSolomonDecode(candidate.words, si);
   const risk = moduleRisk(candidate, size);
+
+  // Модули с известным значением: в них сомнений нет, значение известно.
+  const known = knownModulesOf(size, head);
+  const knownSet = new Set<number>(known);
+
   const doubt: number[] = [];
   for (let i = 0; i < risk.length; i += 1) {
-    if (risk[i] >= DOUBT_RISK) doubt.push(i);
+    if (risk[i] >= DOUBT_RISK && !knownSet.has(i)) doubt.push(i);
   }
+  const marked = markedWords(modules, options.marked ?? []);
   return {
     size,
     suspects: rankSuspects(candidate, modules, size, head.length, start, si.dataCapacity),
     risk,
     doubt,
-    marked: markedWords(modules, options.marked ?? []),
+    marked,
+    known,
+    knownWords: [...Array(head.length).keys()],
+    knownMarked: marked.filter((word) => word < head.length),
     errors: decoded ? decoded.errors : null,
     erasable: si.errorCodewords,
   };
@@ -347,18 +399,19 @@ export function repairSymbol(
   const capacity = si.dataCapacity;
   const limit = si.errorCodewords;
   const modules = wordModulesOf(si);
-  const head = hints?.gtin
-    ? [...knownPrefixVariants(hints)].sort((a, b) => b.length - a.length)[0]
-    : [];
+  const head = knownHead(hints);
   const marks = markedWords(modules, options.marked ?? []);
 
   // Отмечено больше, чем стереть можно: дальше считать бессмысленно, а
   // человеку надо сказать об этом прямо, а не молча оставить его в никуда.
-  if (marks.length > limit) {
+  // Слова с известным значением в счёт не идут: их не стирают, а заполняют
+  // введёнными GTIN и SN.
+  const erasableMarks = marks.filter((word) => word >= head.length);
+  if (erasableMarks.length > limit) {
     return {
       code: null,
       problems: [
-        `Отмечено ${marks.length} слов, а стереть можно ${limit}. ` +
+        `Отмечено ${erasableMarks.length} слов, а стереть можно ${limit}. ` +
           'Уберите лишние отметки: каждая лишняя стирает место, которое ' +
           'Reed-Solomon ещё мог бы исправить сам.',
       ],
@@ -368,6 +421,9 @@ export function repairSymbol(
         risk: new Float64Array(size * size),
         doubt: [],
         marked: marks,
+        known: [],
+        knownWords: [...Array(head.length).keys()],
+        knownMarked: marks.filter((word) => word < head.length),
         errors: null,
         erasable: limit,
       },
@@ -381,6 +437,9 @@ export function repairSymbol(
     risk: new Float64Array(size * size),
     doubt: [],
     marked: marks,
+    known: [],
+    knownWords: [...Array(head.length).keys()],
+    knownMarked: marks.filter((word) => word < head.length),
     errors: null,
     erasable: limit,
   };
@@ -391,6 +450,7 @@ export function repairSymbol(
       const start = paddingStart(candidate.words, capacity);
       plan.suspects = rankSuspects(candidate, modules, size, head.length, start, capacity);
       plan.risk = moduleRisk(candidate, size);
+      plan.known = knownModulesOf(size, head);
       const decoded = reedSolomonDecode(candidate.words, si);
       plan.errors = decoded ? decoded.errors : null;
     }
