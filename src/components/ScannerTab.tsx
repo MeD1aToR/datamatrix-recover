@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
+import { nextStage, stageView, type ScanEvent, type ScanStage } from '../app/scanFlow';
 import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
 import { adaptFrame } from '../lib/dmFrame';
 import { detectionStatus } from '../lib/detectStatus';
@@ -87,28 +88,10 @@ interface ScannerTabProps {
 }
 
 /**
- * Состояния сканирования.
- *
- * Раньше здесь была лестница из пяти шагов, и человек видел «Шаг 3 из 5» —
- * хотя переходы между шагами происходили автоматически и прыгали: то сразу
- * на углы, то сразу на починку. Счётчик шагов показывал положение в лестнице,
- * а не то, что происходит с его кодом.
- *
- * Теперь состояние называет происходящее: код читается, нужен GTIN, нужен
- * угол символа. Переходы остались теми же, но человек видит, что делает
- * приложение и что нужно от него.
+ * Состояние сканирования пришло из прикладного слоя: правило «что делать
+ * дальше» описано там, в `src/app/scanFlow.ts`, и не размазано по обработчикам
+ * этого компонента.
  */
-type Stage = 'empty' | 'reading' | 'needHints' | 'searching' | 'needCorners' | 'repairing';
-
-/** Что показывает строка состояния: заголовок и тон плашки. */
-const STAGE_STATUS: Record<Stage, { title: string; tone: 'info' | 'warn' }> = {
-  empty: { title: 'Ждём кадр', tone: 'info' },
-  reading: { title: 'Читаем код…', tone: 'info' },
-  needHints: { title: 'Нужен GTIN и серийный номер', tone: 'warn' },
-  searching: { title: 'Ищем код…', tone: 'info' },
-  needCorners: { title: 'Нужны углы символа', tone: 'warn' },
-  repairing: { title: 'Починка символа', tone: 'warn' },
-};
 
 function toCode(result: ReadResult, source: ScannedCode['source']): ScannedCode {
   return {
@@ -163,7 +146,17 @@ function toRecoveredCode(result: RecoveredResult, source: ScannedCode['source'])
 export default function ScannerTab({ onCode }: ScannerTabProps) {
   const [gtin, setGtin] = useState('');
   const [sn, setSn] = useState('');
-  const [stage, setStage] = useState<Stage>('empty');
+  const [stage, setStage] = useState<ScanStage>('empty');
+  /**
+   * Событие сценария: единственный способ сменить состояние.
+   *
+   * Переходы описаны в прикладном слое, поэтому компонент не решает, что
+   * делать дальше, — он сообщает, что произошло.
+   */
+  const dispatch = useCallback(
+    (event: ScanEvent) => setStage((current) => nextStage(current, event)),
+    [],
+  );
   /** Открыта ли панель распознавания текста с этикетки. */
   const [ocrOpen, setOcrOpen] = useState(false);
   /** Идёт ли чтение фото. */
@@ -320,8 +313,8 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         'точно, вместе с криптографической подписью.',
       kind: 'warn',
     });
-    setStage('needHints');
-  }, []);
+    dispatch({ type: 'readFailed' });
+  }, [dispatch]);
 
   const scanner = useCameraScanner(handleDetected, setHint, {
     getHints: hints,
@@ -457,14 +450,14 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     if (!deep.state.problems.length && !deep.state.cancelled) return;
     deepHandledRef.current = true;
     if (deepCornersRef.current) {
-      setStage('repairing');
+      dispatch({ type: 'searchFailed', byCorners: true });
       setRecoveryNote(
         'По указанным углам код не восстановился. Остаётся ручная починка: ' +
           'отметьте на снимке испорченные модули, а рядом откроется референс.',
       );
       return;
     }
-    setStage('needCorners');
+    dispatch({ type: 'searchFailed', byCorners: false });
     setRecoveryNote(
       'Глубокий поиск ничего не нашёл. Укажите углы символа вручную — приложение ' +
         'прогонит по ним скан, восстановление по GTIN и SN и глубокий поиск заново.',
@@ -521,7 +514,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     setReading(true);
     setPhotoNote(null);
     setRecoveryNote(null);
-    setStage('reading');
+    dispatch({ type: 'frameTaken' });
     needsHintsRef.current = false;
     // Камера больше не нужна: она только мешает, держать её включённой нельзя.
     scannerRef.current?.stop();
@@ -574,7 +567,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
               'в настоящем виде, вместе с криптографической подписью.',
             kind: 'warn',
           });
-          setStage('needHints');
+          dispatch({ type: 'readAsPlainText' });
         }
         return;
       }
@@ -589,13 +582,13 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         text: `${status.title} ${status.advice}`,
         kind: status.tone === 'danger' ? 'danger' : 'warn',
       });
-      setStage('needHints');
+      dispatch({ type: 'readFailed' });
     } catch (e) {
       setPhotoNote({
         text: `Не удалось обработать фото: ${readableError(e)}`,
         kind: 'danger',
       });
-      setStage('needHints');
+      dispatch({ type: 'readFailed' });
     } finally {
       setReading(false);
     }
@@ -624,7 +617,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       });
       if (!answer || answer.kind !== 'hints') {
         setRecoveryNote('Восстановить не удалось: восстановление не ответило.');
-        setStage('searching');
+        dispatch({ type: 'recoveryFailed' });
         return;
       }
       const outcome = answer.outcome;
@@ -640,7 +633,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
           `${status.title}${why} ${status.advice} ` +
             'Включаем глубокий поиск — он идёт в отдельном потоке и показывает ход работы.',
         );
-        setStage('searching');
+        dispatch({ type: 'recoveryFailed' });
         // Новый запуск поиска: его итог нужно разобрать заново, иначе после
         // неудачи приложение не предложит указать углы символа.
         deepCornersRef.current = null;
@@ -666,7 +659,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       );
     } catch (e) {
       setRecoveryNote(`Не удалось восстановить код: ${(e as Error).message}`);
-      setStage('searching');
+      dispatch({ type: 'recoveryFailed' });
     } finally {
       setRecovering(false);
     }
@@ -1042,7 +1035,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
 
   /** Начать заново: другой кадр, другой код. */
   const restart = () => {
-    setStage('empty');
+    dispatch({ type: 'reset' });
     setPhotoNote(null);
     setRecoveryNote(null);
     setPreview(null);
@@ -1357,7 +1350,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   );
 
   /** Что показывает строка состояния. */
-  const status = STAGE_STATUS[stage];
+  const status = stageView(stage);
 
   return (
     <div className={ocrOpen ? 'split' : 'split solo'}>
@@ -1365,7 +1358,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         <div className="card">
           <div className="spread">
             <h2 style={{ margin: 0 }}>Скан</h2>
-            <span className={`badge ${status.tone}`}>{status.title}</span>
+            <span className={`badge ${status.tone}`}>{status.status}</span>
           </div>
 
           {/* Кадр: камера — пока кадра нет, превью — когда кадр уже взят. */}
@@ -1592,12 +1585,12 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
                   </button>
                 )}
                 {stage !== 'needCorners' && (
-                  <button className="btn" onClick={() => setStage('needCorners')} disabled={busy}>
+                  <button className="btn" onClick={() => dispatch({ type: 'cornersRequested' })} disabled={busy}>
                     Указать углы вручную
                   </button>
                 )}
                 {stage !== 'repairing' && (
-                  <button className="btn" onClick={() => setStage('repairing')} disabled={busy}>
+                  <button className="btn" onClick={() => dispatch({ type: 'repairRequested' })} disabled={busy}>
                     Починить вручную
                   </button>
                 )}
