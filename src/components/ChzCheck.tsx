@@ -1,6 +1,14 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
-import { checkMarking, type ChzResult } from '../lib/chz';
+import {
+  chzProxyUrl,
+  chzVerdict,
+  checkMarking,
+  expirationDays,
+  type ChzResult,
+} from '../lib/chz';
+import { categoryTitle, loadCategories, type ChzCategoryMap } from '../lib/chzCategories';
+import BusyButton from './BusyButton';
 
 interface ChzCheckProps {
   /** Содержимое кода маркировки. */
@@ -17,21 +25,10 @@ function formatStamp(date: Date): string {
   )}:${pad(date.getMinutes())}`;
 }
 
-/** «2028-12-31T00:00:00Z» -> «31.12.2028». */
+/** «2028-12-31T00:00:00Z» -> «31.12.2028». Сервер считает полночь по МСК. */
 function formatDate(value: string): string {
   const m = value.match(/^(\d{4})-(\d{2})-(\d{2})/);
   return m ? `${m[3]}.${m[2]}.${m[1]}` : value.slice(0, 10);
-}
-
-/** Сколько дней осталось до срока годности. */
-function daysLeft(value: string): number | null {
-  const m = value.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (!m) return null;
-  const target = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const diff = Math.round((target.getTime() - today.getTime()) / 86_400_000);
-  return Number.isFinite(diff) ? diff : null;
 }
 
 /** «ещё 754 дня» / «ещё 12 дней» / «ещё 1 день». */
@@ -39,11 +36,23 @@ function daysPhrase(days: number): string {
   if (days < 0) return 'срок истёк';
   const mod100 = days % 100;
   const mod10 = days % 10;
-  const word = mod100 >= 11 && mod100 <= 14 ? 'дней' : mod10 === 1 ? 'день' : mod10 >= 2 && mod10 <= 4 ? 'дня' : 'дней';
+  const word =
+    mod100 >= 11 && mod100 <= 14
+      ? 'дней'
+      : mod10 === 1
+        ? 'день'
+        : mod10 >= 2 && mod10 <= 4
+          ? 'дня'
+          : 'дней';
   return `ещё ${days} ${word}`;
 }
 
-type Tone = 'ok' | 'warn' | 'danger' | 'info';
+/** Состояние оборота: сервер отдаёт код, здесь — понятное слово. */
+function circulationText(status: string | undefined): string | null {
+  if (status === 'in_circulation') return 'в обороте';
+  if (status === 'ofd_retail_error') return 'ошибка ОФД';
+  return null;
+}
 
 /** Проверка кода в «Честном знаке». */
 export default function ChzCheck({ code }: ChzCheckProps) {
@@ -51,6 +60,20 @@ export default function ChzCheck({ code }: ChzCheckProps) {
   const [result, setResult] = useState<ChzResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [checkedAt, setCheckedAt] = useState<Date | null>(null);
+  const [categories, setCategories] = useState<ChzCategoryMap>({});
+
+  // Названия товарных групп: из кэша в localStorage, иначе — запрос к сервису.
+  useEffect(() => {
+    const url = chzProxyUrl();
+    if (!url) return;
+    let alive = true;
+    void loadCategories(url).then((map) => {
+      if (alive) setCategories(map);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const run = async () => {
     setState('busy');
@@ -66,39 +89,10 @@ export default function ChzCheck({ code }: ChzCheckProps) {
     }
   };
 
-  const ok = result?.status === 'ok' && result.codeFounded;
-  const notFound = result?.status === 'not_found';
-  // Система маркировки отвечает служебным исключением, если код не разобрался.
-  const broken = notFound && /exception|error|не разобр/i.test(result?.message ?? '');
-
-  // Заголовок, пояснение и совет — по итогу проверки.
-  let tone: Tone = 'info';
-  let title = 'Статус неизвестен';
-  let lead = 'Система маркировки ответила неожиданным статусом.';
-  let advice = 'повторите проверку позже или сверьте код с этикеткой.';
-  if (ok) {
-    tone = 'ok';
-    title = 'Код подлинный';
-    lead = result.checkResult
-      ? 'Код есть в Честном Знаке, криптоподпись верна.'
-      : 'Код есть в Честном Знаке, криптоподпись верна. Статуса оборота ответе нет.';
-    advice =
-      'статус и путь кода лекарства смотрите в личном кабинете МДЛП: лекарства маркируют там.';
-  } else if (notFound && broken) {
-    tone = 'danger';
-    title = 'Код не разобран';
-    lead = 'Система маркировки не смогла разобрать код: содержимое повреждено или собрано неверно.';
-    advice = 'такой код проверку не проходит — пересчитайте содержимое и попробуйте снова.';
-  } else if (notFound) {
-    tone = 'warn';
-    title = 'Код не найден';
-    lead = result?.message
-      ? `Система маркировки не нашла этот код: ${result.message}`
-      : 'Система маркировки не нашла этот код.';
-    advice = 'проверьте, что код считан целиком: в «Честном знаке» код ищут по полному содержимому.';
-  }
-
-  const expDays = result?.expDate ? daysLeft(result.expDate) : null;
+  const verdict = result ? chzVerdict(result) : null;
+  const days = result ? expirationDays(result) : null;
+  const circulation = result ? circulationText(result.outerStatus) : null;
+  const maker = result ? result.producerName || result.manufacturer : null;
 
   return (
     <>
@@ -109,9 +103,15 @@ export default function ChzCheck({ code }: ChzCheckProps) {
         <p className="hint" style={{ marginTop: 8 }}>
           Код отправляется и проверяется в государственной системе маркировки.
         </p>
-        <button className="btn primary" style={{ marginTop: 10 }} onClick={run} disabled={state === 'busy'}>
-          {state === 'busy' ? 'Проверяем…' : 'Проверить в «Честном знаке»'}
-        </button>
+        <BusyButton
+          className="btn primary"
+          style={{ marginTop: 10 }}
+          onClick={() => void run()}
+          busy={state === 'busy'}
+          busyText="Проверяем…"
+        >
+          Проверить в «Честном знаке»
+        </BusyButton>
 
         {state === 'error' && error && (
           <div className="notice danger" style={{ marginTop: 12 }}>
@@ -120,29 +120,38 @@ export default function ChzCheck({ code }: ChzCheckProps) {
         )}
       </div>
 
-      {state === 'done' && result && (
+      {state === 'done' && result && verdict && (
         <div className="card">
           <div className="chz-eyebrow">Статус в Честном знаке</div>
-          <div className={`chz-state ${tone}`}>
+          <div className={`chz-state ${verdict.tone}`}>
             <span className="chz-mark" aria-hidden="true">
-              {tone === 'ok' ? '✓' : tone === 'danger' ? '✕' : tone === 'warn' ? '!' : '•'}
+              {verdict.tone === 'ok' ? '✓' : verdict.tone === 'danger' ? '✕' : verdict.tone === 'warn' ? '!' : '•'}
             </span>
-            {title}
+            {verdict.title}
           </div>
 
-          <p className="chz-lead">{lead}</p>
+          <p className="chz-lead">{verdict.lead}</p>
+          {verdict.detail && <p className="chz-detail">Ответ сервиса: {verdict.detail}</p>}
           <p className="chz-advice">
-            <strong>Что делать:</strong> {advice}
+            <strong>Что делать:</strong> {verdict.advice}
           </p>
 
           {result.productName && <div className="chz-name">{result.productName}</div>}
 
-          {(result.category || result.expDate) && (
+          {(result.category || result.categoryName || result.expDate || circulation) && (
             <div className="chz-facts">
-              {result.category && (
+              {(result.category || result.categoryName) && (
                 <div>
                   <span className="chz-label">Товарная группа</span>
-                  <span className="chz-value">{result.category}</span>
+                  <span className="chz-value">
+                    {categoryTitle(result.category, result.categoryName, categories)}
+                  </span>
+                </div>
+              )}
+              {circulation && (
+                <div>
+                  <span className="chz-label">Оборот</span>
+                  <span className="chz-value">{circulation}</span>
                 </div>
               )}
               {result.expDate && (
@@ -150,7 +159,7 @@ export default function ChzCheck({ code }: ChzCheckProps) {
                   <span className="chz-label">Годен до</span>
                   <span className="chz-value">
                     {formatDate(result.expDate)}
-                    {expDays !== null && <span className="chz-more"> · {daysPhrase(expDays)}</span>}
+                    {days !== null && <span className="chz-more"> · {daysPhrase(days)}</span>}
                   </span>
                 </div>
               )}
@@ -181,12 +190,39 @@ export default function ChzCheck({ code }: ChzCheckProps) {
               <span>{result.cryptoKey}</span>
             </div>
           )}
-          {result.producerName && (
+          {maker && (
             <div className="kv">
               <span>Изготовитель</span>
-              <span>{result.producerName}</span>
+              <span>
+                {maker}
+                {result.manufacturerCountry ? `, ${result.manufacturerCountry}` : ''}
+              </span>
             </div>
           )}
+          {result.form && (
+            <div className="kv">
+              <span>Форма</span>
+              <span>{result.form}</span>
+            </div>
+          )}
+          {result.regNumber && (
+            <div className="kv">
+              <span>Регистрационное удостоверение</span>
+              <span>{result.regNumber}</span>
+            </div>
+          )}
+          {result.ftg && (
+            <div className="kv">
+              <span>Фармгруппа</span>
+              <span>{result.ftg}</span>
+            </div>
+          )}
+          {result.atc?.map((item) => (
+            <div className="kv" key={item}>
+              <span>ATC</span>
+              <span>{item}</span>
+            </div>
+          ))}
 
           {checkedAt && <div className="chz-stamp">Проверено {formatStamp(checkedAt)}</div>}
         </div>

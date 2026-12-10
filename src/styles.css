@@ -677,6 +677,14 @@ label.field > span {
   color: var(--text-muted);
 }
 
+/* Дословный ответ сервиса: он приходит по-английски, поэтому мелким шрифтом. */
+.chz-detail {
+  margin: 8px 0 0;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+
 .chz-name {
   margin-top: 14px;
   background: var(--bg);
