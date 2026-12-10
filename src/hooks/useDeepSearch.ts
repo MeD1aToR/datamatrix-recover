@@ -123,7 +123,17 @@ export function useDeepSearch() {
         hints,
         ...options,
       };
-      worker.postMessage(request, [buffer]);
+      try {
+        worker.postMessage(request, [buffer]);
+      } catch (e) {
+        // Задание не ушло: поиск не должен висеть в состоянии «идёт».
+        worker.terminate();
+        workerRef.current = null;
+        setState({
+          ...INITIAL,
+          problems: [`Глубокий поиск не удался: ${(e as Error).message}`],
+        });
+      }
     },
     [],
   );

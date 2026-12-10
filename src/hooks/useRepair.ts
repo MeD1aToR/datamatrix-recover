@@ -81,7 +81,18 @@ export function useRepair() {
         hints,
         marked,
       };
-      worker.postMessage(request, [buffer]);
+      try {
+        worker.postMessage(request, [buffer]);
+      } catch (e) {
+        // Задание не ушло: починка не должна висеть в состоянии «идёт».
+        worker.terminate();
+        workerRef.current = null;
+        setState({
+          running: false,
+          code: null,
+          problems: [`Починка не удалась: ${(e as Error).message}`],
+        });
+      }
     },
     [],
   );

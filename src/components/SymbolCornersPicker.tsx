@@ -17,6 +17,10 @@ import { canvasPoint, type Point } from '../lib/pixels';
  * где символ стоит, и показывается увеличенно — а весь кадр остаётся доступен
  * кнопкой.
  *
+ * Как только углы расставлены, показывается область, заданная ими, с запасом
+ * вокруг: видно, что именно приложение возьмёт в работу, и промахнутые углы
+ * можно переставить кликом по точке.
+ *
  * Порядок кликов — по часовой стрелке, начиная с верхнего левого угла на
  * фото. Сам символ приложение повернёт в рабочую ориентацию: finder-полосы
  * слева и снизу, как в коде маркировки.
@@ -45,8 +49,8 @@ export default function SymbolCornersPicker({ frame, onCancel, onDone }: SymbolC
   const [points, setPoints] = useState<Point[]>([]);
   /** Зона кадра, где стоит символ. */
   const [zone, setZone] = useState<SymbolZone | null>(null);
-  /** Показываем вырез зоны, а не весь кадр. */
-  const [zoomed, setZoomed] = useState(false);
+  /** Показываем весь кадр по требованию человека. */
+  const [whole, setWhole] = useState(false);
   /** Идёт ли поиск зоны. */
   const [searching, setSearching] = useState(true);
 
@@ -67,7 +71,6 @@ export default function SymbolCornersPicker({ frame, onCancel, onDone }: SymbolC
       setSearching(false);
       if (result && result.kind === 'zone') {
         setZone(result.zone);
-        setZoomed(true);
       }
     });
     return () => {
@@ -75,21 +78,48 @@ export default function SymbolCornersPicker({ frame, onCancel, onDone }: SymbolC
     };
   }, [frame, run]);
 
-  /** Показываемый кусок кадра: вырез зоны или весь кадр. */
+  /**
+   * Область, заданная поставленными углами.
+   *
+   * Показывать её с запасом нужно, чтобы человек видел, что именно приложение
+   * возьмёт в работу, и мог уточнить углы: клик по точке переставляет её.
+   * Без этого зона, найденная детектором, остаётся единственным, на что можно
+   * смотреть, — а она на снимке часто лежит мимо символа.
+   */
+  const cornerBox = useMemo(() => {
+    if (points.length < 3) return null;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const point of points) {
+      minX = Math.min(minX, point.x);
+      minY = Math.min(minY, point.y);
+      maxX = Math.max(maxX, point.x);
+      maxY = Math.max(maxY, point.y);
+    }
+    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+  }, [points]);
+
+  /** Показываемый кусок кадра: углы, зона символа или весь кадр. */
   const view = useMemo(() => {
-    if (!zoomed || !zone) {
+    if (whole) {
       return { x: 0, y: 0, width: frame.width, height: frame.height };
     }
-    const pad = Math.round(Math.max(zone.width, zone.height) * ZONE_PAD);
-    const x = Math.max(0, Math.round(zone.x - pad));
-    const y = Math.max(0, Math.round(zone.y - pad));
+    const box = cornerBox ?? zone;
+    if (!box) {
+      return { x: 0, y: 0, width: frame.width, height: frame.height };
+    }
+    const pad = Math.round(Math.max(box.width, box.height) * ZONE_PAD);
+    const x = Math.max(0, Math.round(box.x - pad));
+    const y = Math.max(0, Math.round(box.y - pad));
     return {
       x,
       y,
-      width: Math.max(1, Math.min(frame.width - x, Math.round(zone.width + pad * 2))),
-      height: Math.max(1, Math.min(frame.height - y, Math.round(zone.height + pad * 2))),
+      width: Math.max(1, Math.min(frame.width - x, Math.round(box.width + pad * 2))),
+      height: Math.max(1, Math.min(frame.height - y, Math.round(box.height + pad * 2))),
     };
-  }, [frame, zone, zoomed]);
+  }, [cornerBox, frame, whole, zone]);
 
   /** Во сколько раз вырез показывается крупнее кадра. */
   const scale = useMemo(() => {
@@ -173,7 +203,7 @@ export default function SymbolCornersPicker({ frame, onCancel, onDone }: SymbolC
     ctx.imageSmoothingEnabled = true;
 
     // На полном кадре зона символа обводится: видно, где искать.
-    if (!zoomed && zone) {
+    if (whole && zone) {
       const left = (zone.x - view.x) * scale;
       const top = (zone.y - view.y) * scale;
       ctx.strokeStyle = '#f5c518';
@@ -216,7 +246,7 @@ export default function SymbolCornersPicker({ frame, onCancel, onDone }: SymbolC
       ctx.textBaseline = 'middle';
       ctx.fillText(String(index + 1), at.x, at.y);
     });
-  }, [drawRadius, frame, points, scale, toCanvas, view, zone, zoomed]);
+  }, [drawRadius, frame, points, scale, toCanvas, view, whole, zone]);
 
   const ready = points.length === 4;
 
@@ -224,17 +254,19 @@ export default function SymbolCornersPicker({ frame, onCancel, onDone }: SymbolC
     <div style={{ marginTop: 12 }}>
       <div className="notice info">
         {ready
-          ? 'Углы указаны. Нажмите «Готово» — приложение доведёт их по коду и прочитает символ.'
+          ? 'Углы указаны. Показана область, которую приложение возьмёт в работу, — ' +
+            'если что-то попало мимо, поставьте точку ещё раз. Нажмите «Готово»: ' +
+            'приложение доведёт углы по коду и прочитает символ.'
           : `Кликните по углам символа по часовой стрелке: ${CORNER_NAMES[points.length]}.`}
         <div className="hint">
           Углы ставятся как они видны на фото. Сам символ приложение повернёт в рабочую
           ориентацию: finder-полосы слева и снизу, как в коде маркировки.
         </div>
       </div>
-      {zone && (
+      {(zone || cornerBox) && (
         <div className="button-row" style={{ marginTop: 8 }}>
-          <button className="btn" onClick={() => setZoomed((value) => !value)}>
-            {zoomed ? 'Показать весь кадр' : 'Приблизить к символу'}
+          <button className="btn" onClick={() => setWhole((value) => !value)}>
+            {whole ? (cornerBox ? 'Показать выбранную область' : 'Приблизить к символу') : 'Показать весь кадр'}
           </button>
         </div>
       )}
@@ -254,9 +286,13 @@ export default function SymbolCornersPicker({ frame, onCancel, onDone }: SymbolC
       <div className="hint" style={{ marginTop: 6 }}>
         {searching
           ? 'Ищем, где стоит символ…'
-          : zoomed && zone
-            ? 'Показана зона, где стоит символ. Углы ставятся по ней.'
-            : 'Показан весь кадр.'}
+          : whole
+            ? 'Показан весь кадр.'
+            : cornerBox
+              ? 'Показана область, заданная вашими углами, с запасом вокруг — её приложение возьмёт в работу.'
+              : zone
+                ? 'Показана зона, где стоит символ. Углы ставятся по ней.'
+                : 'Показан весь кадр.'}
         {points.length > 0 && ` Поставлено точек: ${points.length} из 4. Клик по точке переставляет её.`}
       </div>
       <div className="button-row" style={{ marginTop: 10 }}>

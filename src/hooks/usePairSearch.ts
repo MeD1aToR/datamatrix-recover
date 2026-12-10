@@ -116,7 +116,18 @@ export function usePairSearch() {
         })),
         ...options,
       };
-      worker.postMessage(request, buffers);
+      try {
+        worker.postMessage(request, buffers);
+      } catch (e) {
+        // Задание не ушло: поиск не должен висеть в состоянии «идёт».
+        worker.terminate();
+        workerRef.current = null;
+        setState((prev) => ({
+          ...prev,
+          running: false,
+          problems: [`Восстановление по двум кадрам не удалось: ${(e as Error).message}`],
+        }));
+      }
     },
     [],
   );

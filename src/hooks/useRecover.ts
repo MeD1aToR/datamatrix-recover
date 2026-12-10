@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { RecoverDone, RecoverJob, RecoverResult } from '../platform/workers/recover.worker';
+import { transferableJob } from '../platform/workerTransfer';
 
 /** Состояние восстановления. */
 export interface RecoverState {
@@ -30,25 +31,13 @@ interface Pending {
   resolve: (result: RecoverResult | null) => void;
 }
 
-/** Буферы задания: они передаются воркеру, а не копируются. */
-function buffersOf(job: RecoverJob): ArrayBuffer[] {
-  const out: ArrayBuffer[] = [];
-  if (job.kind === 'sizes') {
-    for (const frame of job.frames) out.push(frame.data);
-  } else if (job.kind === 'pairPrep') {
-    out.push(job.first.data);
-    if (job.second) out.push(job.second.data);
-  } else {
-    out.push(job.data);
-  }
-  return out;
-}
-
 export function useRecover() {
   const [state, setState] = useState<RecoverState>(INITIAL);
   const workerRef = useRef<Worker | null>(null);
   const queueRef = useRef<Pending[]>([]);
   const activeRef = useRef<Pending | null>(null);
+  /** Продолжение очереди: воркер зовёт его, когда пришёл ответ. */
+  const pumpRef = useRef<() => void>(() => {});
 
   /** Задание выполнено: результат получает и состояние, и вызвавший. */
   const finish = useCallback(
@@ -70,8 +59,7 @@ export function useRecover() {
   }, []);
 
   /** Воркер создаётся при первом задании и живёт до размонтирования. */
-  const ensureWorker = useCallback((): Worker => {
-    if (workerRef.current) return workerRef.current;
+  const createWorker = useCallback((): Worker => {
     const worker = new Worker(new URL('../platform/workers/recover.worker.ts', import.meta.url), {
       type: 'module',
     });
@@ -84,10 +72,7 @@ export function useRecover() {
       finish(pending, message.result, message.problems);
 
       // Следующее задание из очереди.
-      const next = queueRef.current.shift();
-      if (!next) return;
-      activeRef.current = next;
-      worker.postMessage(next.job, buffersOf(next.job));
+      pumpRef.current();
     };
 
     worker.onerror = (event) => {
@@ -102,6 +87,39 @@ export function useRecover() {
     workerRef.current = worker;
     return worker;
   }, [dropAll, finish]);
+
+  /** Отправляет задание в воркер. Неудача отправки не должна вводить в тупик. */
+  const send = useCallback(
+    (pending: Pending): boolean => {
+      try {
+        const worker = workerRef.current ?? createWorker();
+        const { job, buffers } = transferableJob(pending.job);
+        worker.postMessage(job, buffers);
+        return true;
+      } catch (e) {
+        // Задание не ушло — ждать ответа по нему бессмысленно. Освобождаем
+        // место и сообщаем о неудаче, иначе очередь встанет и приложение
+        // перестанет реагировать совсем.
+        if (activeRef.current === pending) activeRef.current = null;
+        finish(pending, null, [`Восстановление не удалось: ${(e as Error).message}`]);
+        return false;
+      }
+    },
+    [createWorker, finish],
+  );
+
+  /** Берёт следующее задание из очереди: после неудачи очередь продолжается. */
+  const advance = useCallback(() => {
+    const next = queueRef.current.shift();
+    if (!next) return;
+    activeRef.current = next;
+    if (!send(next)) advance();
+  }, [send]);
+
+  // Воркер зовёт продолжение очереди; ссылка обновляется на каждом рендере.
+  useEffect(() => {
+    pumpRef.current = advance;
+  }, [advance]);
 
   // Воркер закрывается при размонтировании — иначе он живёт до перезагрузки.
   useEffect(() => {
@@ -130,10 +148,12 @@ export function useRecover() {
           return;
         }
         activeRef.current = pending;
-        ensureWorker().postMessage(job, buffersOf(job));
+        if (send(pending)) return;
+        // Отправка не вышла: очередь не должна остаться стоять.
+        advance();
       });
     },
-    [ensureWorker],
+    [advance, send],
   );
 
   return { state, run, cancel };
