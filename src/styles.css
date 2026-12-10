@@ -87,11 +87,35 @@ body {
 .app-help {
   grid-area: help;
   flex: none;
-  min-height: 34px;
-  padding: 6px 10px;
+  padding: 0;
+  width: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: 0.75rem;
   font-weight: 550;
   white-space: nowrap;
+}
+
+/*
+ * На телефоне подпись «О приложении» в шапке не помещается: остаётся
+ * квадратная иконка «?». На большом экране — как было.
+ */
+.app-help-text {
+  display: none;
+}
+
+.app-help-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid currentColor;
+  border-radius: 5px;
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .app-header h1 {
@@ -159,6 +183,16 @@ body {
 
 .card > h2 {
   margin: 0 0 10px;
+  font-size: 0.8rem;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+/* Подзаголовок внутри карточки: отделяет часть карточки от предыдущей. */
+.card h3 {
+  margin: 16px 0 8px;
   font-size: 0.8rem;
   font-weight: 650;
   text-transform: uppercase;
@@ -839,6 +873,20 @@ label.field > span {
 
   .app-header p {
     display: block;
+  }
+
+  /* На большом экране кнопка снова с подписью и обычной ширины. */
+  .app-help {
+    width: auto;
+    padding: 6px 10px;
+  }
+
+  .app-help-text {
+    display: inline;
+  }
+
+  .app-help-icon {
+    display: none;
   }
 
   .tabs {

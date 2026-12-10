@@ -107,7 +107,11 @@ export default function ParseView({
                 title={showChz ? undefined : 'Проверка в «Честном знаке» не настроена в этой сборке'}
                 onClick={() => {
                   const node = chzRef.current;
-                  if (node) node.open = true;
+                  if (!node) return;
+                  node.open = true;
+                  // Блок раскрывается внизу или в соседней колонке — без прокрутки
+                  // нажатие выглядит как «ничего не произошло».
+                  node.scrollIntoView({ behavior: 'smooth', block: 'center' });
                 }}
               >
                 Проверить в «Честном знаке»

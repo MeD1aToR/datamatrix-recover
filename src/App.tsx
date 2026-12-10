@@ -89,8 +89,16 @@ export default function App() {
             </button>
           ))}
         </nav>
-        <button className="btn ghost app-help" onClick={() => setHelpOpen(true)}>
-          О приложении
+        <button
+          className="btn ghost app-help"
+          onClick={() => setHelpOpen(true)}
+          title="О приложении"
+          aria-label="О приложении"
+        >
+          <span className="app-help-text">О приложении</span>
+          <span className="app-help-icon" aria-hidden="true">
+            ?
+          </span>
         </button>
       </header>
 

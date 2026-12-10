@@ -197,8 +197,57 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
               )}
             </div>
           )}
-        </div>
 
+          {/* Символ — в той же карточке, что и ввод: результат не должен быть
+              отдельным блоком, до которого надо догадываться, где он. */}
+          <h3>Символ</h3>
+          {result ? (
+            <>
+              <div className="preview" dangerouslySetInnerHTML={{ __html: svgMarkup }} />
+              <div className="kv" style={{ marginTop: 10 }}>
+                <span>Размер</span>
+                <span>
+                  {symbolWidth(bySize(result.size))}×{symbolHeight(bySize(result.size))} модулей
+                </span>
+              </div>
+              <div className="kv">
+                <span>Режим</span>
+                <span>GS1 (FNC1 в первой позиции) · ]d2</span>
+              </div>
+              <div className="kv">
+                <span>Кодирование</span>
+                <span>{result.modeName}</span>
+              </div>
+              <div className="kv">
+                <span>Данные</span>
+                <span>
+                  {result.dataBytes} байт → {result.codewordCount} кодовых слов
+                </span>
+              </div>
+              <div className="kv">
+                <span>Физический размер</span>
+                <span>
+                  {((result.size + 8) * moduleMm).toFixed(1)}×{((result.size + 8) * moduleMm).toFixed(1)} мм
+                </span>
+              </div>
+              <div className="button-row" style={{ marginTop: 12 }}>
+                <button className="btn primary" disabled={exporting} onClick={save}>
+                  {exporting ? 'Сохраняем…' : 'Сохранить'}
+                </button>
+              </div>
+              {exportError && (
+                <div className="notice danger" style={{ marginTop: 10 }}>
+                  {exportError}
+                </div>
+              )}
+            </>
+          ) : (
+            <p className="hint">Введите содержимое кода — символ появится здесь.</p>
+          )}
+        </div>
+      </div>
+
+      <div className="split-side">
         <div className="card">
           <h2>Параметры</h2>
           <div className="field-grid">
@@ -329,55 +378,6 @@ export default function GeneratorTab({ initialContent }: GeneratorTabProps) {
             </p>
           </label>
         </details>
-      </div>
-
-      <div className="split-side">
-        <div className="card">
-          <h2>Результат</h2>
-          {result ? (
-            <>
-              <div className="preview" dangerouslySetInnerHTML={{ __html: svgMarkup }} />
-              <div className="kv" style={{ marginTop: 10 }}>
-                <span>Символ</span>
-                <span>
-                  {symbolWidth(bySize(result.size))}×{symbolHeight(bySize(result.size))} модулей
-                </span>
-              </div>
-              <div className="kv">
-                <span>Режим</span>
-                <span>GS1 (FNC1 в первой позиции) · ]d2</span>
-              </div>
-              <div className="kv">
-                <span>Кодирование</span>
-                <span>{result.modeName}</span>
-              </div>
-              <div className="kv">
-                <span>Данные</span>
-                <span>
-                  {result.dataBytes} байт → {result.codewordCount} кодовых слов
-                </span>
-              </div>
-              <div className="kv">
-                <span>Физический размер</span>
-                <span>
-                  {((result.size + 8) * moduleMm).toFixed(1)}×{((result.size + 8) * moduleMm).toFixed(1)} мм
-                </span>
-              </div>
-              <div className="button-row" style={{ marginTop: 12 }}>
-                <button className="btn primary" disabled={exporting} onClick={save}>
-                  {exporting ? 'Сохраняем…' : 'Сохранить'}
-                </button>
-              </div>
-              {exportError && (
-                <div className="notice danger" style={{ marginTop: 10 }}>
-                  {exportError}
-                </div>
-              )}
-            </>
-          ) : (
-            <p className="hint">Введите содержимое кода — символ появится здесь.</p>
-          )}
-        </div>
 
         <details className="reference">
           <summary>Как печатать</summary>
