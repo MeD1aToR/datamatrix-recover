@@ -14,6 +14,10 @@ tools/tmp_*.py
 # wasm копируется скриптом scripts/copy-wasm.mjs при сборке
 public/wasm
 
+# Распознаватель текста копируется скриптом scripts/copy-tesseract.mjs при сборке:
+# это около 14 МБ, в репозитории ему не место, а в поставку приложения — надо.
+public/tesseract
+
 # Python
 __pycache__
 *.pyc

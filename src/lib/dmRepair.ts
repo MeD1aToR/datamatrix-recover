@@ -38,6 +38,7 @@ import {
 } from './dmRecover';
 import { normalizeGrid } from './dmLocal';
 import { base64Codewords, paddingScore } from './dmLayout';
+import { containsSimilar } from './ocrSimilar';
 import { reedSolomonDecode, reedSolomonDecodeWithErasures } from './rs';
 
 /** Модуль символа: строка и столбец. */
@@ -511,7 +512,8 @@ export function repairSymbol(
             mode: 'erasures',
             confirmed: {
               gtin: hints?.gtin ? decoded.text.includes(hints.gtin.replace(/\D/g, '')) : false,
-              sn: hints?.sn ? decoded.text.includes(hints.sn.trim()) : false,
+              sn: hints?.sn ? containsSimilar(decoded.text, hints.sn.trim()) : false,
+              snExact: hints?.sn ? decoded.text.includes(hints.sn.trim()) : true,
             },
           },
           problems: [],

@@ -32,6 +32,7 @@ import { contentProblems } from './dmContent';
 import { decodeHighLevel } from './dmDecode';
 import { knownPrefixVariants, type RecoveredCode, type RecoveryHints } from './dmRecover';
 import { base64Codewords } from './dmLayout';
+import { containsSimilar } from './ocrSimilar';
 import { hasSignature } from './gs1Check';
 import { reedSolomonDecode, reedSolomonDecodeWithErasures } from './rs';
 
@@ -274,7 +275,8 @@ export function recoverFromPair(
         mode: 'pair',
         confirmed: {
           gtin: hints?.gtin ? found.text.includes(hints.gtin.replace(/\D/g, '')) : false,
-          sn: hints?.sn ? found.text.includes(hints.sn.trim()) : false,
+          sn: hints?.sn ? containsSimilar(found.text, hints.sn.trim()) : false,
+          snExact: hints?.sn ? found.text.includes(hints.sn.trim()) : true,
         },
       },
       problems: [],

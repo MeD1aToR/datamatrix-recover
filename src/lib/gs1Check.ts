@@ -9,6 +9,7 @@
 
 import { GS, parseGs1ElementString } from './gs1';
 import { isValidGtin } from './gtin';
+import { looksSame } from './ocrSimilar';
 
 /** Длина криптографической подписи AI (92) в байтах. */
 export const SIGNATURE_BYTES = 32;
@@ -203,7 +204,13 @@ export function checkContent(text: string, expected: ContentExpectations = {}): 
   }
   const expectedSn = expected.sn?.trim() ?? '';
   if (expectedSn && serials.length === 1 && serials[0].value !== expectedSn) {
-    problems.push('AI (21): серийный номер в коде не совпадает с указанным на этикетке.');
+    // Серийный номер сверяется мягко: символы, которые выглядят одинаково
+    // («l» и «1», «O» и «0»), не считаются расхождением — их путает и
+    // распознавание, и человек при наборе. Строгое расхождение остаётся
+    // только когда символы действительно разные.
+    if (!looksSame(serials[0].value, expectedSn)) {
+      problems.push('AI (21): серийный номер в коде не совпадает с указанным на этикетке.');
+    }
   }
 
   // Даты в коде сверяются с этикеткой, но не подставляются в него:

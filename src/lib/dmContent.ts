@@ -7,6 +7,7 @@
  */
 
 import { checkContent, hasSignature } from './gs1Check';
+import { containsSimilar } from './ocrSimilar';
 import type { RecoveryHints } from './dmRecover';
 
 /** Текст без управляющих символов — похож на настоящее содержимое кода. */
@@ -47,7 +48,8 @@ export function missingSignatureNote(text: string, hints?: RecoveryHints): strin
   const gtin = hints?.gtin?.replace(/\D/g, '') ?? '';
   const sn = hints?.sn?.trim() ?? '';
   const confirmed =
-    (gtin.length >= 8 && text.includes(gtin)) || (sn.length >= 2 && text.includes(sn));
+    (gtin.length >= 8 && text.includes(gtin)) ||
+    (sn.length >= 2 && containsSimilar(text, sn));
   if (!confirmed) return null;
   return (
     'GTIN и серийный номер подтверждены, но криптографическая подпись (92) не восстановлена — ' +

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
 import { adaptFrame } from '../lib/dmFrame';
 import { detectionStatus } from '../lib/detectStatus';
+import type { OcrResult } from '../lib/ocr';
 import { orientCorners } from '../lib/dmPrefix';
 import { estimateSharpness } from '../lib/preprocess';
 import { isGs1, scannerWasmUrl, type RecoveredResult } from '../lib/scan';
@@ -14,6 +15,7 @@ import { useRepair } from '../hooks/useRepair';
 import { scaleCorners } from '../lib/dmPairFrames';
 import type { ModuleRef } from '../lib/dmRepair';
 import BusyButton from './BusyButton';
+import OcrPanel from './OcrPanel';
 import PairRecovery from './PairRecovery';
 import SymbolCornersPicker from './SymbolCornersPicker';
 import SymbolReference from './SymbolReference';
@@ -132,8 +134,19 @@ function toCode(result: ReadResult, source: ScannedCode['source']): ScannedCode 
   };
 }
 
-function toRecoveredCode(result: RecoveredResult, source: ScannedCode['source']): ScannedCode {
-  return {
+/**
+ * Предупреждение о серийном номере.
+ *
+ * Совпадение по похожим символам («l» вместо «1») — это не то же самое, что
+ * точное совпадение: в коде мог остаться ошибочный символ, и такой код стоит
+ * сверить с этикеткой.
+ */
+function snNote(confirmed: { sn: boolean; snExact?: boolean }): string {
+  if (!confirmed.sn || confirmed.snExact !== false) return '';
+  return ' Серийный номер совпал с указанным только по похожим символам — сверьте с этикеткой.';
+}
+
+function toRecoveredCode(result: RecoveredResult, source: ScannedCode['source']): ScannedCode {  return {
     text: result.text,
     symbologyIdentifier: result.gs1 ? ']d2' : null,
     contentType: null,
@@ -230,6 +243,41 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     if (sn.trim().length >= 2) out.sn = sn.trim();
     return out;
   }, [gtin, sn]);
+
+  /**
+   * Значение из распознавания попадает в поле.
+   *
+   * Человек нажал кнопку — значит, доверяет. Подставляем как есть: если символ
+   * распознан неверно, человек поправит поле вручную, у него перед глазами
+   * снимок с рамками вокруг найденных строк.
+   */
+  const pickOcr = useCallback((kind: 'gtin' | 'sn', value: string) => {
+    if (kind === 'gtin') setGtin(value);
+    else setSn(value);
+    setRecoveryNote('Значение подставлено из распознавания. Сверьте его с этикеткой.');
+  }, []);
+
+  /**
+   * Распознавание закончилось: пустые поля заполняются найденным.
+   *
+   * Заполняются только пустые: введённое руками значение человек знает лучше
+   * машины, и молча перебивать его нельзя.
+   */
+  const onOcrResult = useCallback(
+    (result: OcrResult) => {
+      const found = result.analysis.gtin;
+      const serial = result.analysis.sn;
+      if (found && !gtin.trim()) setGtin(found.value);
+      if (serial && !sn.trim()) setSn(serial.value);
+      if (found || serial) {
+        setRecoveryNote(
+          'Распознано с этикетки. Сверьте значения с этикеткой и поправьте, если нужно: ' +
+            'распознавание ошибается в похожих символах — «l» вместо «1», «O» вместо «0».',
+        );
+      }
+    },
+    [gtin, sn],
+  );
 
   const handleDetected = (result: ReadResult) => {
     onCode(toCode(result, 'camera'));
@@ -577,6 +625,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       setRecoveryNote(
         `Код восстановлен ${how}: исправлено ${recovered.errors} слов` +
           (recovered.confirmed.gtin ? ', GTIN подтверждён.' : '.') +
+          snNote(recovered.confirmed) +
           (outcome.ms ? ` Заняло ${(outcome.ms / 1000).toFixed(1)} с.` : ''),
       );
     } catch (e) {
@@ -747,7 +796,8 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
         onCode(toRecoveredCode(restored, source));
         setRecoveryNote(
           `Код восстановлен по указанным углам: исправлено ${restored.errors} слов` +
-            (restored.confirmed.gtin ? ', GTIN подтверждён.' : '.'),
+            (restored.confirmed.gtin ? ', GTIN подтверждён.' : '.') +
+            snNote(restored.confirmed),
         );
         return;
       }
@@ -1175,6 +1225,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   /** Поля GTIN и SN: нужны и на шаге подсказок, и на шаге ручных углов. */
   const hintsFields = (
     <>
+      <OcrPanel frame={lastPhotoRef.current ?? cameraFrame} onPick={pickOcr} onResult={onOcrResult} />
       <div className="field-grid" style={{ marginTop: 12 }}>
         <label className="field">
           <span>GTIN</span>
