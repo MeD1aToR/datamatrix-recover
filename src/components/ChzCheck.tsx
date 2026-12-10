@@ -99,11 +99,8 @@ export default function ChzCheck({ code }: ChzCheckProps) {
 
   return (
     <>
-      <div className="card">
-        <div className="spread">
-          <h2 style={{ margin: 0 }}>Проверка в «Честном знаке»</h2>
-        </div>
-        <p className="hint" style={{ marginTop: 8 }}>
+      <div className="chz-panel">
+        <p className="hint">
           Код отправляется и проверяется в государственной системе маркировки.
         </p>
         <BusyButton
@@ -124,7 +121,7 @@ export default function ChzCheck({ code }: ChzCheckProps) {
       </div>
 
       {state === 'done' && result && verdict && (
-        <div className="card">
+        <div className="chz-panel">
           <div className="chz-eyebrow">Статус в Честном знаке</div>
           <div className={`chz-state ${verdict.tone}`}>
             <span className="chz-mark" aria-hidden="true">

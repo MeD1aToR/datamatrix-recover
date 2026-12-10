@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 
 import { copyText } from '../lib/download';
 import { describeAi, formatElementString, type Analysis } from '../lib/analyze';
@@ -40,6 +40,11 @@ export default function ParseView({
   recovery,
 }: ParseViewProps) {
   const elementString = formatElementString(analysis);
+  // Проверка в «Честном знаке» спрятана в раскрывающийся блок: кнопка в карточке
+  // «Состав кода» его открывает, чтобы не заставлять искать блок внизу по странице.
+  const chzRef = useRef<HTMLDetailsElement>(null);
+  const showChz = chzAvailable() && Boolean(analysis.raw);
+
   const gs1Badge = analysis.structureOk ? (
     analysis.isGs1 ? (
       <span className="badge ok">GS1 · ]d2</span>
@@ -83,148 +88,140 @@ export default function ParseView({
           </ul>
         </div>
       )}
-      <div className="card">
-        <div className="spread">
-          <h2 style={{ margin: 0 }}>Символ</h2>
-          {gs1Badge}
-        </div>
-        <pre className="code-text" style={{ marginTop: 10 }}>
-          {analysis.raw || '—'}
-        </pre>
-        <div className="button-row" style={{ marginTop: 10 }}>
-          <CopyButton text={analysis.raw} />
-          <button className="btn primary" onClick={() => onGenerate(analysis.normalized)}>
-            Сгенерировать этот код
-          </button>
-        </div>
-      </div>
 
-      <div className="card">
-        <h2>Элементная строка</h2>
-        <p className="hint">␟ — разделитель групп (GS, 0x1D).</p>
-        <pre className="code-text">{elementString}</pre>
-      </div>
+      <div className="split">
+        <div className="split-main">
+          <div className="card">
+            <div className="spread">
+              <h2 style={{ margin: 0 }}>Состав кода</h2>
+              {gs1Badge}
+            </div>
+            <pre className="code-text" style={{ marginTop: 10 }}>
+              {analysis.raw || '—'}
+            </pre>
+            <div className="button-row" style={{ marginTop: 10 }}>
+              <CopyButton text={analysis.raw} />
+              <button
+                className="btn"
+                disabled={!showChz}
+                title={showChz ? undefined : 'Проверка в «Честном знаке» не настроена в этой сборке'}
+                onClick={() => {
+                  const node = chzRef.current;
+                  if (node) node.open = true;
+                }}
+              >
+                Проверить в «Честном знаке»
+              </button>
+              <button className="btn primary" onClick={() => onGenerate(analysis.normalized)}>
+                Сгенерировать этот код
+              </button>
+            </div>
 
-      {chzAvailable() && analysis.raw && <ChzCheck code={analysis.raw} />}
+            {/* Все группы кода — в одном списке: отдельные карточки повторяли те же значения. */}
+            <div className="ai-list" style={{ marginTop: 12 }}>
+              {analysis.elements.map((el, index) => {
+                const info = el.ai ? describeAi(el.ai) : { title: 'Не разобрано', hint: undefined };
+                // Дополнения к строке группы: контрольные цифры, EAN-13, hex крипто-хвоста.
+                const gtin =
+                  el.ai === '01' && analysis.gtin && analysis.gtin.value === el.value
+                    ? analysis.gtin
+                    : null;
+                const sscc =
+                  el.ai === '00' && analysis.sscc && analysis.sscc.value === el.value
+                    ? analysis.sscc
+                    : null;
+                const crypto = analysis.crypto.find((c) => c.ai === el.ai && c.value === el.value);
+                const date = analysis.dates.find((d) => d.ai === el.ai && d.value === el.value);
 
-      <div className="card">
-        <h2>Состав кода</h2>
-        <div className="ai-list">
-          {analysis.elements.map((el, index) => {
-            const info = el.ai ? describeAi(el.ai) : { title: 'Не разобрано', hint: undefined };
-            return (
-              <div className="ai-row" key={`${el.ai}-${index}`}>
-                <span className="ai-key">{el.ai ? `(${el.ai})` : '—'}</span>
-                <div className="ai-body">
-                  <div className="ai-title">{info.title}</div>
-                  <div className="ai-value">{el.value || '—'}</div>
-                  {(info.hint || el.truncated) && (
-                    <div className="ai-sub">
-                      {info.hint}
-                      {el.truncated ? ' · значение короче, чем должно быть' : ''}
+                const subParts: ReactNode[] = [];
+                if (info.hint) subParts.push(info.hint);
+                if (el.truncated) subParts.push('значение короче, чем должно быть');
+                if (gtin) {
+                  subParts.push(
+                    <span key="cd" style={{ color: gtin.valid ? 'var(--ok)' : 'var(--danger)' }}>
+                      контрольная цифра {gtin.valid ? 'сходится' : 'не сходится'}
+                    </span>,
+                  );
+                  if (gtin.ean13) subParts.push(`EAN-13 ${gtin.ean13}`);
+                  if (gtin.prefix) {
+                    subParts.push(
+                      `префикс GS1 ${gtin.prefix}${gtin.country ? ` · ${gtin.country}` : ''}`,
+                    );
+                  }
+                }
+                if (sscc) {
+                  subParts.push(
+                    <span key="cd" style={{ color: sscc.valid ? 'var(--ok)' : 'var(--danger)' }}>
+                      контрольная цифра {sscc.valid ? 'сходится' : 'не сходится'}
+                    </span>,
+                  );
+                }
+                if (crypto) {
+                  subParts.push(
+                    crypto.byteLength !== null ? `${crypto.byteLength} байт` : 'не base64',
+                  );
+                  if (crypto.hex) {
+                    subParts.push(
+                      <span key="hex" style={{ wordBreak: 'break-all' }}>
+                        hex: {crypto.hex}
+                      </span>,
+                    );
+                  }
+                }
+
+                return (
+                  <div className="ai-row" key={`${el.ai}-${index}`}>
+                    <span className="ai-key">{el.ai ? `(${el.ai})` : '—'}</span>
+                    <div className="ai-body">
+                      <div className="ai-title">{info.title}</div>
+                      <div className="ai-value">
+                        {el.value || '—'}
+                        {date?.iso ? ` · ${date.iso}` : ''}
+                      </div>
+                      {subParts.length > 0 && (
+                        <div className="ai-sub">
+                          {subParts.map((part, i) => (
+                            <span key={i}>
+                              {i > 0 ? ' · ' : ''}
+                              {part}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                  )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        <div className="split-side">
+          <div className="card">
+            <h2>Элементная строка</h2>
+            <p className="hint">␟ — разделитель групп (GS, 0x1D).</p>
+            <pre className="code-text">{elementString}</pre>
+          </div>
+
+          {analysis.warnings.length > 0 && (
+            <details className="reference">
+              <summary>Замечания и детали ({analysis.warnings.length})</summary>
+              {analysis.warnings.map((w, i) => (
+                <div className="notice warn" key={i}>
+                  {w}
                 </div>
-              </div>
-            );
-          })}
+              ))}
+            </details>
+          )}
+
+          {showChz && (
+            <details className="reference" ref={chzRef}>
+              <summary>Проверка в «Честном знаке»</summary>
+              <ChzCheck code={analysis.raw} />
+            </details>
+          )}
         </div>
       </div>
-
-      {analysis.gtin && (
-        <div className="card">
-          <h2>Код товара (GTIN)</h2>
-          <div className="kv">
-            <span>GTIN-14</span>
-            <span>{analysis.gtin.value}</span>
-          </div>
-          <div className="kv">
-            <span>Контрольная цифра</span>
-            <span style={{ color: analysis.gtin.valid ? 'var(--ok)' : 'var(--danger)' }}>
-              {analysis.gtin.valid ? 'сходится' : 'не сходится'}
-            </span>
-          </div>
-          {analysis.gtin.ean13 && (
-            <div className="kv">
-              <span>EAN-13</span>
-              <span>{analysis.gtin.ean13}</span>
-            </div>
-          )}
-          {analysis.gtin.prefix && (
-            <div className="kv">
-              <span>Префикс GS1</span>
-              <span>
-                {analysis.gtin.prefix}
-                {analysis.gtin.country ? ` · ${analysis.gtin.country}` : ''}
-              </span>
-            </div>
-          )}
-        </div>
-      )}
-
-      {analysis.sscc && (
-        <div className="card">
-          <h2>Транспортная упаковка (SSCC)</h2>
-          <div className="kv">
-            <span>SSCC</span>
-            <span>{analysis.sscc.value}</span>
-          </div>
-          <div className="kv">
-            <span>Контрольная цифра</span>
-            <span style={{ color: analysis.sscc.valid ? 'var(--ok)' : 'var(--danger)' }}>
-              {analysis.sscc.valid ? 'сходится' : 'не сходится'}
-            </span>
-          </div>
-        </div>
-      )}
-
-      {analysis.dates.length > 0 && (
-        <div className="card">
-          <h2>Даты</h2>
-          {analysis.dates.map((d) => (
-            <div className="kv" key={d.ai}>
-              <span>({d.ai}) {describeAi(d.ai).title}</span>
-              <span>
-                {d.value}
-                {d.iso ? ` · ${d.iso}` : ''}
-              </span>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {analysis.crypto.length > 0 && (
-        <div className="card">
-          <h2>Крипто-хвост</h2>
-          {analysis.crypto.map((c) => (
-            <div key={c.ai} style={{ marginBottom: 10 }}>
-              <div className="kv">
-                <span>({c.ai}) {describeAi(c.ai).title}</span>
-                <span>{c.byteLength !== null ? `${c.byteLength} байт` : 'не base64'}</span>
-              </div>
-              <div className="ai-value" style={{ marginTop: 4, wordBreak: 'break-all' }}>
-                {c.value}
-              </div>
-              {c.hex && (
-                <div className="ai-sub" style={{ wordBreak: 'break-all' }}>
-                  hex: {c.hex}
-                </div>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-
-      {analysis.warnings.length > 0 && (
-        <div className="card">
-          <h2>Замечания</h2>
-          {analysis.warnings.map((w, i) => (
-            <div className="notice warn" key={i}>
-              {w}
-            </div>
-          ))}
-        </div>
-      )}
     </>
   );
 }
