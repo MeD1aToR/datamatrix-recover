@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { DeepProgress } from '../lib/dmDeep';
-import type { RecoveredCode, RecoveryHints } from '../lib/dmRecover';
+import type { RecoveredCode, RecoveryHints, SymbolCorners } from '../lib/dmRecover';
 import type {
   DeepSearchDone,
   DeepSearchProgress,
@@ -37,6 +37,13 @@ export interface DeepSearchRunOptions {
   deep?: number;
   /** Ограничение по времени, мс. */
   timeLimitMs?: number;
+  /**
+   * Углы, указанные человеком.
+   *
+   * С ними поиск идёт по сетке, построенной из углов: человек указывает место
+   * один раз, а приложение перебирает вокруг него размеры и повороты.
+   */
+  corners?: SymbolCorners;
 }
 
 const INITIAL: DeepSearchState = {

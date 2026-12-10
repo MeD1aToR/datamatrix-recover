@@ -19,11 +19,19 @@
  */
 
 import { wordModulesOf, type SymbolInfo } from './dm';
-import { detectCandidatesBySize, SIZE_PRIORITY } from './dmDetect';
+import { detectCandidatesBySize, SIZE_PRIORITY, type FittedCandidate } from './dmDetect';
 import { SHARPEN_SETTINGS, sharpen } from './dmDeconv';
 import { fitNodesByKnown, sampleNodesGrid, type GridNodes } from './dmDeform';
 import { normalizeGrid } from './dmLocal';
-import { fitCornersByKnown, prefixBits, prefixGridAgreement, symbolAgreement } from './dmPrefix';
+import {
+  fitCornersByKnown,
+  prefixAgreement,
+  prefixBits,
+  prefixGridAgreement,
+  rotateCorners,
+  structureAgreement,
+  symbolAgreement,
+} from './dmPrefix';
 import {
   knownPrefixVariants,
   matrixForValues,
@@ -77,6 +85,16 @@ export interface DeepSearchOptions {
   timeLimitMs?: number;
   /** Доводить ли лучшие сетки по известному началу кода. */
   calibrate?: boolean;
+  /**
+   * Углы, указанные человеком.
+   *
+   * Если углы заданы, перебор идёт не по гипотезам детектора, а по сетке,
+   * построенной из этих углов: для каждого размера проверяются четыре
+   * поворота, и выигрывает тот, где сходятся структура символа и известная
+   * часть кода. Так человек указывает место один раз, а дальше приложение
+   * перебирает вокруг него.
+   */
+  corners?: SymbolCorners;
 }
 
 /** Сетка, найденная перебором. */
@@ -230,6 +248,46 @@ export function calibrateGrid(
 }
 
 /**
+ * Гипотезы сетки по указанным человеком углам.
+ *
+ * Человек указывает четыре угла — а в каком повороте стоит символ, он не знает:
+ * на фото код может быть повёрнут, и finder-полосы окажутся не там. Поэтому для
+ * каждого размера проверяются все четыре поворота, и выигрывает тот, у которого
+ * сходятся два признака: структура символа (finder- и timing-паттерны) и
+ * известная часть кода (GTIN и серийный номер).
+ *
+ * Символ этот считается по-разному, чем при разборе: `symbolAgreement` сам
+ * перебирает повороты и выбирает лучший, а здесь поворот задан человеком, и
+ * менять его нельзя — иначе поменяется смысл отметок человека.
+ */
+function cornerCandidates(
+  frame: Frame,
+  corners: SymbolCorners,
+  sizes: number[],
+  hints?: RecoveryHints,
+): [number, FittedCandidate[]][] {
+  const out: [number, FittedCandidate[]][] = [];
+  for (const size of sizes) {
+    const bits = hints?.gtin ? prefixBits(size, hints) : [];
+    const list: FittedCandidate[] = [];
+    for (let turn = 0; turn < 4; turn += 1) {
+      const turned = rotateCorners(corners, turn);
+      const prefix = bits.length ? Math.max(0, prefixAgreement(frame, turned, size, bits)) : 0;
+      const score = prefix + structureAgreement(frame, turned, size);
+      const modulePx =
+        Math.hypot(
+          turned.topRight.x - turned.topLeft.x,
+          turned.topRight.y - turned.topLeft.y,
+        ) / size;
+      list.push({ corners: turned, size, score, modulePx });
+    }
+    list.sort((a, b) => b.score - a.score);
+    out.push([size, list]);
+  }
+  return out;
+}
+
+/**
  * Глубокий поиск по кадру.
  *
  * Возвращает полный код, если он нашёлся; иначе — ничего (частичный результат
@@ -263,10 +321,12 @@ export function runDeepSearch(
     elapsedMs: 0,
     etaMs: null,
   });
-  const groups = [
-    ...detectCandidatesBySize(frame, sizes, { budgetMs: 20000, fit: 'structure', fitTop: 24 }),
-    ...detectCandidatesBySize(frame, sizes, { budgetMs: 20000, fit: 'none', loose: true }),
-  ];
+  const groups = options.corners
+    ? cornerCandidates(frame, options.corners, sizes, hints)
+    : [
+        ...detectCandidatesBySize(frame, sizes, { budgetMs: 20000, fit: 'structure', fitTop: 24 }),
+        ...detectCandidatesBySize(frame, sizes, { budgetMs: 20000, fit: 'none', loose: true }),
+      ];
   const total = groups.reduce((sum, [, list]) => sum + Math.min(list.length, hypotheses), 0);
 
   // 2. Разведка: по каждому размеру отбираем гипотезы по известной части
@@ -281,7 +341,12 @@ export function runDeepSearch(
     const ranked = candidates
       .map((candidate) => ({
         candidate,
-        agreement: symbolAgreement(frame, candidate.corners, size, bits),
+        // По указанным углам поворот задан человеком: `symbolAgreement` повороты
+        // перебирает сам и выбрал бы другой, а здесь оценка уже посчитана
+        // для каждого поворота отдельно.
+        agreement: options.corners
+          ? candidate.score
+          : symbolAgreement(frame, candidate.corners, size, bits),
       }))
       .sort((a, b) => b.agreement - a.agreement || b.candidate.score - a.candidate.score);
 

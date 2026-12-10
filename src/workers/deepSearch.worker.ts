@@ -8,7 +8,7 @@
  */
 
 import { runDeepSearch, type DeepProgress } from '../lib/dmDeep';
-import type { Frame, RecoveredCode, RecoveryHints } from '../lib/dmRecover';
+import type { Frame, RecoveredCode, RecoveryHints, SymbolCorners } from '../lib/dmRecover';
 
 /** Запрос на поиск. */
 export interface DeepSearchRequest {
@@ -19,6 +19,11 @@ export interface DeepSearchRequest {
   height: number;
   /** Известные значения кода: GTIN, серийный номер. */
   hints?: RecoveryHints;
+  /**
+   * Углы, указанные человеком: если заданы, поиск идёт по сетке, построенной
+   * из этих углов, а не по гипотезам детектора.
+   */
+  corners?: SymbolCorners;
   /** Шаг сетки в фазе разведки, в модулях. */
   step?: number;
   /** Сколько гипотез детектора проверять на каждый размер. */
@@ -74,6 +79,7 @@ self.onmessage = (event: MessageEvent<DeepSearchRequest | { type: 'cancel' }>) =
       hypotheses: message.hypotheses,
       deep: message.deep,
       timeLimitMs: message.timeLimitMs,
+      corners: message.corners,
       isCancelled: () => cancelled,
       onProgress: (progress) => post({ type: 'progress', progress }),
     });

@@ -16,6 +16,7 @@ import type { ModuleRef } from '../lib/dmRepair';
 import BusyButton from './BusyButton';
 import PairRecovery from './PairRecovery';
 import SymbolCornersPicker from './SymbolCornersPicker';
+import SymbolReference from './SymbolReference';
 import SymbolRepairPicker from './SymbolRepairPicker';
 import type { ReadResult } from 'zxing-wasm/reader';
 
@@ -86,21 +87,40 @@ interface ScannerTabProps {
 /**
  * Шаги сканирования.
  *
- * 1. кадр — камера или файл;
- * 2. чтение в лоб — код читается как есть, без перебора;
- * 3. восстановление по GTIN и SN с этикетки — известная часть подставляется
- *    как достоверная, остальное считается по контрольным словам;
- * 4. глубокий поиск — перебор вариантов сетки, если и это не вышло.
+ * Лестница идёт от простого к сложному, и каждый следующий шаг берёт то, что
+ * удалось на предыдущем:
+ *
+ * 1. **кадр** — камера или файл, базовый скан (код читается как есть);
+ * 2. **подсказки** — GTIN и SN с этикетки: известная часть подставляется как
+ *    достоверная, остальное считается по контрольным словам;
+ * 3. **глубокий поиск** — перебор вариантов сетки, если и это не вышло;
+ * 4. **ручные углы** — человек показывает, где стоит символ, и приложение
+ *    прогоняет по этим углам весь поиск заново: скан, восстановление по
+ *    GTIN и SN, глубокий поиск;
+ * 5. **ручная починка** — отметка испорченных модулей, рядом референс.
  */
-type Step = 'frame' | 'read' | 'hints' | 'deep';
+type Step = 'frame' | 'read' | 'hints' | 'deep' | 'corners' | 'repair';
 
-const STEP_NUMBER: Record<Step, number> = { frame: 1, read: 2, hints: 3, deep: 4 };
+/** Всего шагов в лестнице. */
+const STEP_TOTAL = 5;
+
+const STEP_NUMBER: Record<Step, number> = {
+  frame: 1,
+  read: 1,
+  hints: 2,
+  deep: 3,
+  corners: 4,
+  repair: 5,
+};
 
 const STEP_TITLE: Record<Step, string> = {
   frame: 'Шаг 1 — возьмите кадр: камера или фото кода.',
-  read: 'Шаг 2 — читаем код как есть, без перебора.',
-  hints: 'Шаг 3 — код не прочитан. Введите GTIN и серийный номер с этикетки.',
-  deep: 'Шаг 4 — глубокий поиск: перебор вариантов сетки, это долго.',
+  read: 'Шаг 1 — читаем код как есть, без перебора.',
+  hints: 'Шаг 2 — код не прочитан. Введите GTIN и серийный номер с этикетки.',
+  deep: 'Шаг 3 — глубокий поиск: перебор вариантов сетки, это долго.',
+  corners:
+    'Шаг 4 — укажите углы символа вручную: приложение прогонит по ним весь поиск заново.',
+  repair: 'Шаг 5 — почините символ вручную: отметьте испорченные модули.',
 };
 
 function toCode(result: ReadResult, source: ScannedCode['source']): ScannedCode {
@@ -133,6 +153,10 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   const [reading, setReading] = useState(false);
   /** Идёт ли восстановление кода. */
   const [recovering, setRecovering] = useState(false);
+  /** Идёт ли полный прогон по указанным углам. */
+  const [fullRun, setFullRun] = useState(false);
+  /** Что сейчас делает полный прогон: видно, какая стадия идёт. */
+  const [runStage, setRunStage] = useState<string | null>(null);
   /** Идёт ли подготовка починки: поиск символа и его размера. */
   const [preparing, setPreparing] = useState(false);
   const [photoNote, setPhotoNote] = useState<{ text: string; kind: 'warn' | 'danger' } | null>(
@@ -152,8 +176,8 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   /** Углы символа, указанные пользователем: на первом кадре и на втором. */
   const [manualFirst, setManualFirst] = useState<SymbolCorners | null>(null);
   const [manualSecond, setManualSecond] = useState<SymbolCorners | null>(null);
-  /** На каком кадре идёт разметка сейчас. */
-  const [pickerTarget, setPickerTarget] = useState<'first' | 'second' | null>(null);
+  /** На каком кадре идёт разметка сейчас: реставрация показывается по кнопке. */
+  const [pickerTarget, setPickerTarget] = useState<'second' | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const pairFileRef = useRef<HTMLInputElement>(null);
   const lastPhotoRef = useRef<ImageData | null>(null);
@@ -162,6 +186,18 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   const scannerRef = useRef<CameraScanner | null>(null);
   /** Переход к шагу подсказок делается один раз за попытку. */
   const needsHintsRef = useRef(false);
+  /**
+   * Разобран ли уже итог глубокого поиска.
+   *
+   * Поиск завершается один раз, и его итог нужно разобрать один раз: иначе
+   * переход «поиск не нашёл → укажите углы» сработает повторно, когда человек
+   * вернётся к шагу с углами, и перепрыгнет сразу к починке.
+   */
+  const deepHandledRef = useRef(false);
+  /** Углы, по которым шёл последний глубокий поиск: null — поиск шёл по детектору. */
+  const deepCornersRef = useRef<SymbolCorners | null>(null);
+  /** Открывалась ли починка для текущего шага: в StrictMode эффекты выполняются дважды. */
+  const repairOpenedRef = useRef(false);
 
   /** Восстановление по двум кадрам: перебор контрольных слов, с прогрессом. */
   const pair = usePairSearch();
@@ -247,6 +283,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   const busy =
     reading ||
     recovering ||
+    fullRun ||
     preparing ||
     deep.state.running ||
     pair.state.running ||
@@ -342,6 +379,33 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     if (!problems.length) return;
     setRecoveryNote(`Починка не сошлась: ${problems[0]}`);
   }, [repair.state.problems, repair.state.running]);
+
+  /**
+   * Глубокий поиск закончился ничем — ведём дальше по лестнице.
+   *
+   * Поиск по детектору ничего не нашёл: место символа на снимке приложение
+   * определить не смогло, и дальше идти может только человек — он указывает
+   * углы. Если и по указанным углам ничего не вышло, остаётся ручная починка.
+   */
+  useEffect(() => {
+    if (deep.state.running || deepHandledRef.current) return;
+    if (deep.state.code) return;
+    if (!deep.state.problems.length && !deep.state.cancelled) return;
+    deepHandledRef.current = true;
+    if (deepCornersRef.current) {
+      setStep('repair');
+      setRecoveryNote(
+        'По указанным углам код не восстановился. Остаётся ручная починка: ' +
+          'отметьте на снимке испорченные модули, а рядом откроется референс.',
+      );
+      return;
+    }
+    setStep('corners');
+    setRecoveryNote(
+      'Глубокий поиск ничего не нашёл. Укажите углы символа вручную — приложение ' +
+        'прогонит по ним скан, восстановление по GTIN и SN и глубокий поиск заново.',
+    );
+  }, [deep.state.cancelled, deep.state.code, deep.state.problems, deep.state.running]);
 
   /** Камера в браузере доступна только в защищённом контексте (https или localhost). */
   const cameraAvailable = window.isSecureContext;
@@ -493,6 +557,10 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
             'Включаем глубокий поиск — он идёт в отдельном потоке и показывает ход работы.',
         );
         setStep('deep');
+        // Новый запуск поиска: его итог нужно разобрать заново, иначе после
+        // неудачи приложение не предложит указать углы символа.
+        deepCornersRef.current = null;
+        deepHandledRef.current = false;
         deep.start(frame, hints());
         return;
       }
@@ -527,6 +595,9 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
       return;
     }
     setRecoveryNote(null);
+    // Поиск идёт по детектору: место символа приложение ищет само.
+    deepCornersRef.current = null;
+    deepHandledRef.current = false;
     deep.start(frame, hints());
   };
 
@@ -630,52 +701,82 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     }
   };
 
-  /** Восстановление по указанным вручную углам: один кадр, без перебора пары. */
-  const runManualCorners = async () => {
-    const first = lastPhotoRef.current ?? cameraFrame;
+  /**
+   * Полный прогон по указанным углам.
+   *
+   * Человек показал, где стоит символ, — и приложение повторяет по этому
+   * месту весь поиск: сначала читает символ как есть, потом восстанавливает по
+   * введённым GTIN и SN, и если и это не вышло — глубоко перебирает сетку
+   * вокруг указанных углов. Три стадии подряд, а не по одной: место символа
+   * на снимке неизвестно, и пока оно не названо, каждый следующий заход
+   * повторяет одну и ту же ошибку.
+   */
+  const runFullRun = async () => {
+    const frame = lastPhotoRef.current ?? cameraFrame;
     const corners = firstCorners();
-    if (!first || !corners) return;
-    setRecovering(true);
+    if (!frame || !corners) {
+      setRecoveryNote('Сначала укажите углы символа.');
+      return;
+    }
+    setFullRun(true);
+    setRecoveryNote(null);
+    const payload = {
+      data: frame.data.slice().buffer,
+      width: frame.width,
+      height: frame.height,
+      corners,
+      wasmUrl: scannerWasmUrl(),
+    };
+    const source = lastPhotoRef.current ? 'file' : 'camera';
     try {
-      const answer = await recover.run({
-        kind: 'corners',
-        data: first.data.slice().buffer,
-        width: first.width,
-        height: first.height,
-        corners,
-        hints: hints(),
-        wasmUrl: scannerWasmUrl(),
-      });
-      if (!answer || answer.kind !== 'corners') {
-        setRecoveryNote('По указанным углам код не прочитался: восстановление не ответило.');
+      // Стадия 1: скан по указанным углам — как есть, без подсказок.
+      setRunStage('Стадия 1 из 3 — читаем символ по указанным углам…');
+      const scan = await recover.run({ kind: 'corners', ...payload });
+      const scanned = scan && scan.kind === 'corners' ? scan.report.code : null;
+      if (scanned?.gs1) {
+        onCode(toRecoveredCode(scanned, source));
+        setRecoveryNote(`Код прочитан по указанным углам: исправлено ${scanned.errors} слов.`);
         return;
       }
-      const report = answer.report;
-      if (report.code) {
-        onCode(
-          toRecoveredCode(
-            {
-              text: report.code.text,
-              gs1: report.code.gs1,
-              mode: report.code.mode,
-              errors: report.code.errors,
-              size: report.code.size,
-              confirmed: report.code.confirmed,
-            },
-            'file',
-          ),
-        );
+
+      // Стадия 2: те же углы, но с введёнными GTIN и SN.
+      setRunStage('Стадия 2 из 3 — восстанавливаем по введённым GTIN и SN…');
+      const withHints = await recover.run({ kind: 'corners', ...payload, hints: hints() });
+      const restored = withHints && withHints.kind === 'corners' ? withHints.report.code : null;
+      if (restored) {
+        onCode(toRecoveredCode(restored, source));
         setRecoveryNote(
-          `Код восстановлен по указанным углам: исправлено ${report.code.errors} слов.`,
+          `Код восстановлен по указанным углам: исправлено ${restored.errors} слов` +
+            (restored.confirmed.gtin ? ', GTIN подтверждён.' : '.'),
         );
         return;
       }
+
+      // Прочитан без режима GS1 (метка FNC1): код показываем, но честно
+      // говорим, что настоящий код с подписью восстановится по GTIN и SN.
+      if (scanned) {
+        onCode(toRecoveredCode(scanned, source));
+        setRecoveryNote(
+          'Код прочитан по указанным углам, но как обычный текст — без режима GS1. ' +
+            'Введите GTIN и серийный номер, и приложение восстановит код с подписью.',
+        );
+        return;
+      }
+
+      // Стадия 3: глубокий поиск по указанным углам.
+      setRunStage('Стадия 3 из 3 — глубокий поиск по указанным углам…');
       setRecoveryNote(
-        `По указанным углам код не прочитался: ${report.problems[0] ?? 'неизвестно'}. ` +
-          'Добавьте второй кадр — реставрацию.',
+        'По указанным углам код не восстановился. Включаем глубокий поиск по ним — ' +
+          'он идёт в отдельном потоке и показывает ход работы.',
       );
+      deepCornersRef.current = corners;
+      deepHandledRef.current = false;
+      deep.start(frame, hints(), { corners });
+    } catch (e) {
+      setRecoveryNote(`Не удалось прогнать поиск по указанным углам: ${(e as Error).message}`);
     } finally {
-      setRecovering(false);
+      setFullRun(false);
+      setRunStage(null);
     }
   };
 
@@ -797,6 +898,20 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
   };
 
   /**
+   * Шаг починки открывается сразу: человек пришёл сюда именно затем, чтобы
+   * чинить.
+   *
+   * Рабочий кадр собирается в отдельном потоке — это занимает секунды, и на
+   * телефоне интерфейс при этом не должен замирать.
+   */
+  useEffect(() => {
+    if (step !== 'repair') return;
+    if (repairOpenedRef.current) return;
+    repairOpenedRef.current = true;
+    void openRepair();
+  }, [step]);
+
+  /**
    * Человек выбрал другой размер символа.
    *
    * Отметки относятся к конкретной сетке модулей, поэтому при смене размера
@@ -857,116 +972,12 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     repairKeyRef.current = '';
     lastPhotoRef.current = null;
     needsHintsRef.current = false;
+    deepHandledRef.current = false;
+    deepCornersRef.current = null;
+    repairOpenedRef.current = false;
   };
 
-  /** Блок указания углов символа вручную и починки вручную. */
-  const cornersBlock = (
-    <div className="stack" style={{ marginTop: 12 }}>
-      <div className="notice info">
-        <strong>Символ не нашёлся?</strong> Покажите, где он стоит: кликните по четырём
-        его углам — и приложение прочитает символ по указанному месту.
-        <div className="hint">
-          Точнее всего указывать углы на том кадре, где символ видно резко — обычно это
-          реставрация. Углы с одного кадра переносятся на другой, если кадры отличаются
-          только размером.
-        </div>
-      </div>
-      <div className="button-row">
-        <button
-          className="btn"
-          onClick={() => setPickerTarget((value) => (value === 'first' ? null : 'first'))}
-          disabled={busy || !(lastPhotoRef.current ?? cameraFrame)}
-        >
-          {pickerTarget === 'first' ? 'Закрыть разметку' : 'Углы на снимке'}
-        </button>
-        <button
-          className="btn"
-          onClick={() => setPickerTarget((value) => (value === 'second' ? null : 'second'))}
-          disabled={busy || !pairFrame}
-        >
-          {pickerTarget === 'second' ? 'Закрыть разметку' : 'Углы на реставрации'}
-        </button>
-        {manualFirst && (
-          <BusyButton
-            className="btn primary"
-            onClick={runManualCorners}
-            busy={recovering}
-            busyText="Восстанавливаем…"
-            disabled={busy}
-          >
-            Восстановить по указанным углам
-          </BusyButton>
-        )}
-      </div>
-      {(manualFirst || manualSecond) && !pickerTarget && (
-        <div className="hint">
-          Углы указаны: {manualFirst ? 'на снимке' : ''}
-          {manualFirst && manualSecond ? ' и ' : ''}
-          {manualSecond ? 'на реставрации' : ''}.
-        </div>
-      )}
-      {pickerTarget === 'first' && (lastPhotoRef.current ?? cameraFrame) && (
-        <SymbolCornersPicker
-          frame={lastPhotoRef.current ?? cameraFrame!}
-          onCancel={() => setPickerTarget(null)}
-          onDone={(corners) => {
-            setManualFirst(corners);
-            setPickerTarget(null);
-            setRecoveryNote('Углы на снимке указаны. Теперь можно прочитать код по ним.');
-          }}
-        />
-      )}
-      {pickerTarget === 'second' && pairFrame && (
-        <SymbolCornersPicker
-          frame={pairFrame}
-          onCancel={() => setPickerTarget(null)}
-          onDone={(corners) => {
-            setManualSecond(corners);
-            setPickerTarget(null);
-            setRecoveryNote('Углы на реставрации указаны. Теперь можно прочитать код по ним.');
-          }}
-        />
-      )}
-
-      <div className="notice info">
-        <strong>Повреждений больше, чем Reed-Solomon исправляет сам?</strong> Тогда
-        почините символ вручную: отметьте на снимке явно неверные модули — приложение
-        стерет слова, к которым они относятся, и достроит код по контрольным словам.
-      </div>
-      <div className="button-row">
-        <BusyButton
-          onClick={() => void openRepair()}
-          busy={preparing}
-          busyText="Готовим…"
-          disabled={busy || !(lastPhotoRef.current ?? cameraFrame)}
-        >
-          Починить вручную
-        </BusyButton>
-      </div>
-      {repairTarget && (
-        <SymbolRepairPicker
-          frame={repairTarget.frame}
-          corners={repairTarget.corners}
-          size={repairTarget.size}
-          modulePx={repairTarget.modulePx}
-          marks={repairMarks}
-          onMarksChange={setRepairMarks}
-          onSizeChange={changeRepairSize}
-          hints={hints()}
-          running={repair.state.running}
-          onCancel={() => setRepairTarget(null)}
-          onDone={runRepair}
-        />
-      )}
-      {repair.state.running && (
-        <div className="notice info">
-          Починка идёт: перебираются положения сетки и наборы стёртых слов.
-        </div>
-      )}
-    </div>
-  );
-
-  /** Блок восстановления по двум кадрам: одинаков для шагов подсказок и поиска. */
+  /** Блок восстановления по двум кадрам: нужен на шагах подсказок, углов и починки. */
   const pairBlock = (
     <>
       <PairRecovery
@@ -1009,13 +1020,203 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
     </>
   );
 
+  /**
+   * Шаг 4: разметка углов символа вручную.
+   *
+   * Пикер снимка показывается сразу: человек пришёл сюда именно затем, чтобы
+   * показать место символа. Разметка реставрации — по кнопке: второй кадр
+   * нужен не всегда.
+   */
+  const cornersBlock = (
+    <div className="stack" style={{ marginTop: 12 }}>
+      <div className="notice info">
+        <strong>Покажите, где стоит символ.</strong> Кликните по четырём его углам по часовой
+        стрелке — и приложение прогонит по этому месту весь поиск заново: скан, восстановление
+        по GTIN и SN, глубокий поиск.
+        <div className="hint">
+          Точнее всего указывать углы на том кадре, где символ видно резко — обычно это
+          реставрация. Углы с одного кадра переносятся на другой, если кадры отличаются
+          только размером.
+        </div>
+      </div>
+      {(lastPhotoRef.current ?? cameraFrame) && (
+        <SymbolCornersPicker
+          frame={lastPhotoRef.current ?? cameraFrame!}
+          onCancel={() => setManualFirst(null)}
+          onDone={(corners) => {
+            setManualFirst(corners);
+            setRecoveryNote('Углы указаны. Теперь можно прогнать весь поиск по ним.');
+          }}
+        />
+      )}
+      <div className="button-row">
+        <button
+          className="btn"
+          onClick={() => setPickerTarget((value) => (value === 'second' ? null : 'second'))}
+          disabled={busy || !pairFrame}
+        >
+          {pickerTarget === 'second' ? 'Закрыть разметку' : 'Углы на реставрации'}
+        </button>
+        {(manualFirst || manualSecond) && (
+          <span className="hint">
+            Углы указаны: {manualFirst ? 'на снимке' : ''}
+            {manualFirst && manualSecond ? ' и ' : ''}
+            {manualSecond ? 'на реставрации' : ''}.
+          </span>
+        )}
+      </div>
+      {pickerTarget === 'second' && pairFrame && (
+        <SymbolCornersPicker
+          frame={pairFrame}
+          onCancel={() => setPickerTarget(null)}
+          onDone={(corners) => {
+            setManualSecond(corners);
+            setPickerTarget(null);
+            setRecoveryNote('Углы на реставрации указаны.');
+          }}
+        />
+      )}
+    </div>
+  );
+
+  /**
+   * Шаг 5: ручная починка символа и референс рядом.
+   *
+   * Референс свёрнут: на телефоне он большой и мешает разметке, а на
+   * компьютере — наоборот, там с ним сравнивают повреждения.
+   */
+  const repairBlock = (
+    <div className="stack" style={{ marginTop: 12 }}>
+      {!repairTarget && (
+        <>
+          <div className="notice info">
+            <strong>Починим вручную.</strong> Отметьте на снимке явно неверные модули — приложение
+            стерет слова, к которым они относятся, и достроит код по контрольным словам.
+            <div className="hint">
+              Рядом открывается референс — как код должен выглядеть. Он свёрнут: разверните на
+              компьютере, там сравнивать удобнее.
+            </div>
+          </div>
+          <div className="button-row">
+            <BusyButton
+              onClick={() => void openRepair()}
+              busy={preparing}
+              busyText="Готовим…"
+              disabled={busy || !(lastPhotoRef.current ?? cameraFrame)}
+            >
+              Починить вручную
+            </BusyButton>
+          </div>
+        </>
+      )}
+      {repairTarget && (
+        <SymbolRepairPicker
+          frame={repairTarget.frame}
+          corners={repairTarget.corners}
+          size={repairTarget.size}
+          modulePx={repairTarget.modulePx}
+          marks={repairMarks}
+          onMarksChange={setRepairMarks}
+          onSizeChange={changeRepairSize}
+          hints={hints()}
+          running={repair.state.running}
+          onCancel={() => setRepairTarget(null)}
+          onDone={runRepair}
+        />
+      )}
+      {repair.state.running && (
+        <div className="notice info">
+          Починка идёт: перебираются положения сетки и наборы стёртых слов.
+        </div>
+      )}
+      {repairTarget && (
+        <div className="button-row">
+          <BusyButton
+            onClick={() => void openRepair()}
+            busy={preparing}
+            busyText="Готовим…"
+            disabled={busy}
+          >
+            Пересобрать рабочий кадр
+          </BusyButton>
+          <button
+            className="btn"
+            onClick={() => setPickerTarget((value) => (value === 'second' ? null : 'second'))}
+            disabled={busy || !pairFrame}
+          >
+            {pickerTarget === 'second' ? 'Закрыть разметку' : 'Углы на реставрации'}
+          </button>
+        </div>
+      )}
+      {pickerTarget === 'second' && pairFrame && (
+        <SymbolCornersPicker
+          frame={pairFrame}
+          onCancel={() => setPickerTarget(null)}
+          onDone={(corners) => {
+            setManualSecond(corners);
+            setPickerTarget(null);
+            setRecoveryNote('Углы на реставрации указаны. Пересоберите рабочий кадр.');
+          }}
+        />
+      )}
+      <SymbolReference
+        frame={lastPhotoRef.current ?? cameraFrame}
+        corners={manualFirst}
+        size={repairTarget?.size ?? SYMBOL_SIZES[0]}
+        hints={hints()}
+        working={repairTarget?.frame ?? null}
+        second={pairFrame}
+        secondName={pairName}
+      />
+      {pairBlock}
+    </div>
+  );
+
+  /** Поля GTIN и SN: нужны и на шаге подсказок, и на шаге ручных углов. */
+  const hintsFields = (
+    <>
+      <div className="field-grid" style={{ marginTop: 12 }}>
+        <label className="field">
+          <span>GTIN</span>
+          <input
+            type="text"
+            value={gtin}
+            onChange={(e) => setGtin(e.target.value)}
+            inputMode="numeric"
+            placeholder="04660153658471"
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+          />
+        </label>
+        <label className="field">
+          <span>Серийный номер (SN)</span>
+          <input
+            type="text"
+            value={sn}
+            onChange={(e) => setSn(e.target.value)}
+            placeholder="000006JLIGQDQ"
+            spellCheck={false}
+            autoCapitalize="off"
+            autoCorrect="off"
+          />
+        </label>
+      </div>
+      <p className="hint" style={{ marginTop: 10 }}>
+        GTIN подставляется в код как достоверное значение, по серийному номеру проверяется
+        результат. Крипто-хвост (91)/(92) считается по контрольным словам ECC — без знания
+        алгоритма подписи. Без подписи код не считается восстановленным.
+      </p>
+    </>
+  );
+
   return (
     <>
       <div className="card">
         <div className="spread">
           <h2 style={{ margin: 0 }}>Скан</h2>
           <span className="badge info">
-            Шаг {STEP_NUMBER[step]} из 4
+            Шаг {STEP_NUMBER[step]} из {STEP_TOTAL}
           </span>
         </div>
         <p className="hint" style={{ marginTop: 8 }}>
@@ -1107,38 +1308,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
 
         {step === 'hints' && (
           <>
-            <div className="field-grid" style={{ marginTop: 12 }}>
-              <label className="field">
-                <span>GTIN</span>
-                <input
-                  type="text"
-                  value={gtin}
-                  onChange={(e) => setGtin(e.target.value)}
-                  inputMode="numeric"
-                  placeholder="04660153658471"
-                  spellCheck={false}
-                  autoCapitalize="off"
-                  autoCorrect="off"
-                />
-              </label>
-              <label className="field">
-                <span>Серийный номер (SN)</span>
-                <input
-                  type="text"
-                  value={sn}
-                  onChange={(e) => setSn(e.target.value)}
-                  placeholder="000006JLIGQDQ"
-                  spellCheck={false}
-                  autoCapitalize="off"
-                  autoCorrect="off"
-                />
-              </label>
-            </div>
-            <p className="hint" style={{ marginTop: 10 }}>
-              GTIN подставляется в код как достоверное значение, по серийному номеру проверяется
-              результат. Крипто-хвост (91)/(92) считается по контрольным словам ECC — без знания
-              алгоритма подписи. Без подписи код не считается восстановленным.
-            </p>
+            {hintsFields}
             <div className="button-row" style={{ marginTop: 10 }}>
               <BusyButton
                 className="btn primary"
@@ -1153,7 +1323,6 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
                 Другой кадр
               </button>
             </div>
-            {cornersBlock}
             {pairBlock}
           </>
         )}
@@ -1163,6 +1332,7 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
             <p className="hint">
               Глубокий поиск перебирает варианты сетки — находит трудночитаемые и сильно
               повреждённые коды, но идёт долго. Поиск идёт в отдельном потоке, его можно прервать.
+              Если ничего не найдётся, приложение попросит указать углы символа вручную.
             </p>
             <div className="button-row" style={{ marginTop: 10 }}>
               <BusyButton
@@ -1174,14 +1344,68 @@ export default function ScannerTab({ onCode }: ScannerTabProps) {
               >
                 Глубокий поиск
               </BusyButton>
+              <button
+                className="btn"
+                onClick={() => setStep('corners')}
+                disabled={busy || deep.state.running}
+              >
+                Указать углы вручную
+              </button>
               <button className="btn" onClick={restart} disabled={busy || deep.state.running}>
                 Другой кадр
               </button>
             </div>
-            {cornersBlock}
+            {runStage && (
+              <div className="notice info" style={{ marginTop: 10 }}>
+                {runStage}
+              </div>
+            )}
             {pairBlock}
           </div>
         )}
+
+        {step === 'corners' && (
+          <div style={{ marginTop: 12 }}>
+            {hintsFields}
+            {cornersBlock}
+            <div className="button-row" style={{ marginTop: 10 }}>
+              <BusyButton
+                className="btn primary"
+                onClick={() => void runFullRun()}
+                busy={fullRun}
+                busyText="Прогоняем…"
+                disabled={busy || !firstCorners()}
+              >
+                Полный прогон по указанным углам
+              </BusyButton>
+              <button
+                className="btn"
+                onClick={() => setStep('repair')}
+                disabled={busy || deep.state.running}
+              >
+                Перейти к ручной починке
+              </button>
+              <button
+                className="btn"
+                onClick={() => setStep('deep')}
+                disabled={busy || deep.state.running}
+              >
+                Назад к глубокому поиску
+              </button>
+              <button className="btn" onClick={restart} disabled={busy || deep.state.running}>
+                Другой кадр
+              </button>
+            </div>
+            {runStage && (
+              <div className="notice info" style={{ marginTop: 10 }}>
+                {runStage}
+              </div>
+            )}
+            {pairBlock}
+          </div>
+        )}
+
+        {step === 'repair' && repairBlock}
 
         {preview && (
           <div style={{ marginTop: 12 }}>

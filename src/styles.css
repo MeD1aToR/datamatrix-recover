@@ -508,6 +508,42 @@ label.field > span {
   display: block;
 }
 
+/*
+ * Раздел «Референс» — свёрнутый блок с эталонным символом и исходными кадрами.
+ * На телефоне он большой и мешает разметке, поэтому свёрнут по умолчанию.
+ */
+.reference {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  margin-top: 10px;
+  background: var(--surface-2);
+}
+
+.reference > summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.reference-pair {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.reference-pair > figure {
+  margin: 0;
+  flex: 1 1 220px;
+  min-width: 190px;
+}
+
+.reference figcaption {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
 .chip-row {
   display: flex;
   gap: 6px;
