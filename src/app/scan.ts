@@ -75,6 +75,8 @@ export interface ScanOptions {
   tryRotate?: boolean;
   tryInvert?: boolean;
   tryDenoise?: boolean;
+  /** Искать код в уменьшенной копии кадра — быстрее, если код мелкий. */
+  tryDownscale?: boolean;
   textMode?: 'Plain' | 'HRI' | 'Escaped' | 'Hex';
   maxNumberOfSymbols?: number;
   /** Возвращать и невалидные результаты (например, с ошибкой контрольной суммы). */
@@ -90,6 +92,7 @@ export function baseReaderOptions(options: ScanOptions = {}): ReaderOptions {
     tryRotate: options.tryRotate ?? true,
     tryInvert: options.tryInvert ?? true,
     tryDenoise: options.tryDenoise ?? false,
+    tryDownscale: options.tryDownscale ?? true,
     textMode: options.textMode ?? 'Plain',
     maxNumberOfSymbols: options.maxNumberOfSymbols ?? 1,
     returnErrors: options.returnErrors ?? false,

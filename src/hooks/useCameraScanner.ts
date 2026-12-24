@@ -71,6 +71,12 @@ export interface FrameReport {
   videoHeight: number;
   /** Сколько миллисекунд занял проход — для замера скорости. */
   ms: number;
+  /** Сколько раз кадр прочитан с момента прошлого отчёта. */
+  scans: number;
+  /** Сколько раз кадр был неизменным и прочитан не понадобилось. */
+  skipped: number;
+  /** Среднее время быстрого декодирования, мс. */
+  fastMs: number;
 }
 
 export interface CameraScannerOptions {
@@ -103,7 +109,7 @@ export interface CameraScannerOptions {
 }
 
 /** Пауза между кадрами в непрерывном режиме: даём кадру смениться. */
-const CONTINUE_PAUSE_MS = 250;
+const CONTINUE_PAUSE_MS = 120;
 
 /**
  * Сторона кадра для сбора всех символов (рамки).
@@ -114,11 +120,44 @@ const CONTINUE_PAUSE_MS = 250;
 const CONTINUE_SIDE = 640;
 
 /** Как часто собираются рамки: раз в столько кадров. */
-const FRAME_EVERY = 4;
+const FRAME_EVERY = 8;
+
+/** Как часто делается тяжёлый проход: раз в столько кадров. */
+const DEEP_EVERY = 12;
+
+/** Сторона кадра для тяжёлого прохода. */
+const DEEP_SIDE = 1280;
+
+/**
+ * Порог «телефон не успевает», мс.
+ *
+ * Если даже быстрый проход занял столько, лишние проходы (рамки, тяжёлый
+ * поиск) пропускаются: лучше медленнее найти код, чем совсем не найти.
+ */
+const SLOW_FAST_MS = 120;
+
+/**
+ * Насколько кадр изменился — ниже порога кадр считается тем же.
+ *
+ * Считается по выборке пикселей: полное сравнение кадра на телефоне стоит
+ * дороже, чем декодирование.
+ */
+export const FRAME_QUIET = 4;
+
+/** Среднее отличие яркости между двумя кадрами (0..255). */
+export function frameDelta(a: ImageData, b: ImageData): number {
+  const step = 16;
+  let sum = 0;
+  let count = 0;
+  for (let i = 0; i < a.data.length; i += 4 * step) {
+    sum += Math.abs(a.data[i] - b.data[i]);
+    count += 1;
+  }
+  return count ? sum / count : 255;
+}
 
 /** Сторона кадра для быстрого поиска в непрерывном режиме. */
 const CONTINUE_FAST_SIDE = 720;
-
 /**
  * Сканирование камерой: кадр почти в полном разрешении, чтение несколькими
  * вариантами бинаризации, усреднение соседних кадров против шума.
@@ -132,11 +171,18 @@ export function useCameraScanner(
   const streamRef = useRef<MediaStream | null>(null);
   const timerRef = useRef<number | null>(null);
   const busyRef = useRef(false);
+  /** Жив ли цикл чтения: после «стоп» он не должен себя возобновить. */
+  const runningRef = useRef(false);
   const lastRunRef = useRef(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const trackRef = useRef<MediaStreamTrack | null>(null);
   const frameCounterRef = useRef(0);
   const previousFrameRef = useRef<ImageData | null>(null);
+  /** Счётчики для замера: сколько кадров прочитано, сколько пропущено. */
+  const scansRef = useRef(0);
+  const skippedRef = useRef(0);
+  const fastMsSumRef = useRef(0);
+  const fastMsCountRef = useRef(0);
   const hintRef = useRef<string | null>(null);
 
   const [state, setState] = useState<ScannerState>('idle');
@@ -158,6 +204,10 @@ export function useCameraScanner(
   );
 
   const stop = useCallback(() => {
+    // Цикл должен уйти: без этого он сам себя перезапускает и жжёт батарею,
+    // а повторный старт не возобновляет чтение.
+    runningRef.current = false;
+    busyRef.current = false;
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
@@ -286,6 +336,11 @@ export function useCameraScanner(
         videoHeight: video.height,
         /** Сколько миллисекунд занял проход — для замера скорости. */
         ms: Math.round(performance.now() - started),
+        scans: scansRef.current,
+        skipped: skippedRef.current,
+        fastMs: fastMsCountRef.current
+          ? Math.round(fastMsSumRef.current / fastMsCountRef.current)
+          : 0,
       };
     },
     [],
@@ -294,25 +349,46 @@ export function useCameraScanner(
   /**
    * Быстрое чтение кадра.
    *
-   * В непрерывном режиме важна скорость: код в кадре один-два, и хватает двух
-   * попыток. Первая — надёжная (усиленный поиск, находит код при любом
-   * ракурсе), вторая — быстрая запасная: если свет неудачный, глобальный
-   * порог находит код дешевле, чем повторный усиленный поиск.
+   * В непрерывном режиме важна скорость, поэтому усиленный поиск выключен:
+   * zxing в нём прямо «тратит время» на точность. Остаётся базовый поиск —
+   * он находит код на упаковке за доли секунды.
+   *
+   * Инверсия тоже выключена: она нужна только для белого кода на чёрном, а
+   * плата маркировки — чёрный на белом. Зато пустой кадр читается вдвое
+   * дешевле — а именно он и попадается чаще всего.
+   *
+   * Трудные случаи (смазанный код, не тот ракурс) ловит тяжёлый проход ниже.
    */
   const tryReadFast = useCallback(async (frame: ImageData): Promise<ReadResult | null> => {
-    const attempts = [
-      { binarizer: 'LocalAverage' as const },
-      { binarizer: 'GlobalHistogram' as const, tryHarder: false, tryRotate: false },
-    ];
-    for (const attempt of attempts) {
-      const results = await readDataMatrix(frame, { ...attempt, returnErrors: true });
-      const decoded = results.find(isDecoded);
-      if (decoded) return decoded;
-    }
-    return null;
+    const results = await readDataMatrix(frame, {
+      binarizer: 'LocalAverage',
+      returnErrors: true,
+      tryHarder: false,
+      tryRotate: false,
+      tryInvert: false,
+      tryDownscale: true,
+      maxNumberOfSymbols: 1,
+    });
+    return results.find(isDecoded) ?? null;
+  }, []);
+
+  /** Тяжёлый проход: всё включено, на случай смазанного или повёрнутого кода. */
+  const tryReadDeep = useCallback(async (frame: ImageData): Promise<ReadResult | null> => {
+    const results = await readDataMatrix(frame, {
+      binarizer: 'LocalAverage',
+      returnErrors: true,
+      tryHarder: true,
+      tryRotate: true,
+      tryInvert: true,
+      tryDownscale: true,
+      maxNumberOfSymbols: 1,
+    });
+    return results.find(isDecoded) ?? null;
   }, []);
 
   const loop = useCallback(async () => {
+    // Цикл остановлен — больше не читаем кадры.
+    if (!runningRef.current) return;
     if (busyRef.current) {
       timerRef.current = window.setTimeout(() => void loop(), MIN_INTERVAL_MS);
       return;
@@ -333,27 +409,57 @@ export function useCameraScanner(
       const frame = grabFrame(options?.continuous ? CONTINUE_FAST_SIDE : FAST_SIDE);
 
       if (frame) {
-        // Усреднение с предыдущим кадром убирает зерно и дрожание.
         const previous = previousFrameRef.current;
-        const merged =
-          previous && previous.width === frame.width && previous.height === frame.height
-            ? averageFrames([previous, frame])
-            : frame;
+        const sameSize =
+          !!previous && previous.width === frame.width && previous.height === frame.height;
         previousFrameRef.current = frame;
 
         // Непрерывный режим: код ищется быстро, как в обычном сканере, а рамки
         // для всех кодов кадра собираются отдельным лёгким проходом — раз в
         // несколько кадров, чтобы поиск не тормозил.
         if (options?.continuous) {
-          const found = await tryReadFast(merged);
+          // Кадр не изменился — значит, не изменился и код. Декодировать
+          // незачем: телефон под кодом может стоять минуту, и каждое декодирование
+          // зря съедало бы батарею и отзывчивость.
+          if (sameSize && previous && frameDelta(frame, previous) < FRAME_QUIET) {
+            skippedRef.current += 1;
+            if (runningRef.current) {
+              timerRef.current = window.setTimeout(() => void loop(), CONTINUE_PAUSE_MS);
+            }
+            return;
+          }
+
+          // Кадр читается как есть: усреднение с предыдущим кадром размывает
+          // код, а на движущемся телефоне от этого код перестаёт читаться.
+          const fastStarted = performance.now();
+          const found = await tryReadFast(frame);
+          const fastMs = performance.now() - fastStarted;
+          scansRef.current += 1;
+          fastMsSumRef.current += fastMs;
+          fastMsCountRef.current += 1;
+
+          // Телефон не успевает: лишние проходы пропускаем. Код в кадре быстрый
+          // проход всё равно находит, а камера не подтормаживает.
+          const slow = fastMs > SLOW_FAST_MS;
+
           if (found) {
             onDetected?.(found);
             publishHint(null);
+          } else if (!slow && frameCounterRef.current % DEEP_EVERY === 0) {
+            // Тяжёлый проход: смазанный или повёрнутый код.
+            const deepFrame = grabFrame(DEEP_SIDE);
+            if (deepFrame) {
+              const deep = await tryReadDeep(deepFrame);
+              if (deep) {
+                onDetected?.(deep);
+                publishHint(null);
+              }
+            }
           }
 
           // Рамки: все коды кадра разом. Раз в несколько кадров — иначе
           // поиск нескольких символов съедает скорость.
-          if (frameCounterRef.current % FRAME_EVERY === 0) {
+          if (!slow && frameCounterRef.current % FRAME_EVERY === 0) {
             const small = grabFrame(CONTINUE_SIDE);
             if (small) {
               const video = videoRef.current;
@@ -365,9 +471,15 @@ export function useCameraScanner(
             }
           }
 
-          timerRef.current = window.setTimeout(() => void loop(), CONTINUE_PAUSE_MS);
+          if (runningRef.current) {
+            timerRef.current = window.setTimeout(() => void loop(), CONTINUE_PAUSE_MS);
+          }
           return;
         }
+
+        // Усреднение с предыдущим кадром убирает зерно и дрожание.
+        const merged =
+          sameSize && previous ? averageFrames([previous, frame]) : frame;
 
         const found = await tryRead(merged);
         if (found) {
@@ -411,7 +523,7 @@ export function useCameraScanner(
       busyRef.current = false;
     }
 
-    if (streamRef.current) {
+    if (runningRef.current && streamRef.current) {
       timerRef.current = window.setTimeout(() => void loop(), MIN_INTERVAL_MS);
     }
   }, [grabFrame, onDetected, publishHint, scanFrame, stop, tryRead]);
@@ -424,6 +536,7 @@ export function useCameraScanner(
     }
     setError(null);
     setState('starting');
+    runningRef.current = true;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
@@ -434,6 +547,11 @@ export function useCameraScanner(
         },
         audio: false,
       });
+      // Пока включалась камера, её могли уже выключить — тогда поток гасим.
+      if (!runningRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       streamRef.current = stream;
       const track = stream.getVideoTracks()[0];
       trackRef.current = track ?? null;
@@ -456,6 +574,7 @@ export function useCameraScanner(
       setState('running');
       void loop();
     } catch (e) {
+      runningRef.current = false;
       const err = e as DOMException;
       if (err?.name === 'NotAllowedError') {
         setError('Доступ к камере запрещён. Разрешите камеру в настройках сайта или загрузите фото.');
