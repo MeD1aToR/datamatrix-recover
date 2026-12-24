@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-import type { RecoveryHints, SymbolCorners } from '../lib/dmRecover';
+import type { RecoveryHints } from '../lib/dmRecover';
 import { averageFrames, enhanceVariants } from '../lib/preprocess';
 import {
   decodeErrorHint,
@@ -40,37 +40,6 @@ export interface CameraScanner {
   capture: () => ImageData | null;
 }
 
-/**
- * Символ, найденный в кадре.
- *
- * Координаты — в системе кадра, который читался: углы символа нужны, чтобы
- * показать рамку прямо на видео.
- */
-export interface FrameSymbol {
-  /** Углы символа в координатах кадра. */
-  corners: SymbolCorners;
-  /** Содержимое кода; null — символ найден, но не прочитан. */
-  text: string | null;
-  /** Прочитан ли символ. */
-  decoded: boolean;
-  /** Идентификатор символики GS1 (]d2). */
-  symbologyIdentifier: string | null;
-}
-
-/** Что видно в кадре: найденные символы и размеры, в которых даны координаты. */
-export interface FrameReport {
-  /** Найденные в кадре символы. */
-  symbols: FrameSymbol[];
-  /** Ширина кадра, в системе которого даны координаты. */
-  frameWidth: number;
-  /** Высота кадра. */
-  frameHeight: number;
-  /** Ширина видео: в неё координаты переводятся. */
-  videoWidth: number;
-  /** Высота видео. */
-  videoHeight: number;
-}
-
 export interface CameraScannerOptions {
   /** Значения, введённые пользователем вручную (GTIN, SN). */
   getHints?: () => RecoveryHints | undefined;
@@ -91,13 +60,6 @@ export interface CameraScannerOptions {
    * кода в кадре отсекает вызывающий — он решает, что считать новой позицией.
    */
   continuous?: boolean;
-  /**
-   * Что найдено в кадре: и прочитанные символы, и те, что не прочитались.
-   *
-   * Работает только в непрерывном режиме. По углам символов рисуется рамка
-   * прямо на видео — так видно, какой из кодов в кадре уже отсканирован.
-   */
-  onFrame?: (report: FrameReport) => void;
 }
 
 /** Пауза после найденного кода в непрерывном режиме: даём кадру смениться. */
@@ -108,7 +70,7 @@ const CONTINUE_PAUSE_MS = 800;
  * вариантами бинаризации, усреднение соседних кадров против шума.
  */
 export function useCameraScanner(
-  onDetected: ((result: ReadResult) => void) | undefined,
+  onDetected: (result: ReadResult) => void,
   onHint?: (hint: string | null) => void,
   options?: CameraScannerOptions,
 ): CameraScanner {
@@ -221,56 +183,6 @@ export function useCameraScanner(
     [options, publishHint],
   );
 
-  /**
-   * Читает кадр и собирает все найденные символы: и прочитанные, и те, что
-   * не прочитались (смазан, не тот ракурс).
-   *
-   * Один и тот же символ находится несколькими бинаризаторами — такие повторы
-   * отсекаются по положению левого верхнего угла.
-   */
-  const scanFrame = useCallback(
-    async (frame: ImageData, video: { width: number; height: number }): Promise<FrameReport> => {
-      const symbols: FrameSymbol[] = [];
-      const seen = new Set<string>();
-      // Три бинаризатора: каждый находит свой набор символов, но каждый же
-      // и тормозит — на складе скорость важнее.
-      const attempts = [
-        { binarizer: 'LocalAverage' as const },
-        { binarizer: 'GlobalHistogram' as const },
-        { binarizer: 'FixedThreshold' as const },
-      ];
-      for (const attempt of attempts) {
-        const results = await readDataMatrix(frame, {
-          ...attempt,
-          returnErrors: true,
-          // По умолчанию zxing отдаёт один символ; в кадре их бывает больше.
-          maxNumberOfSymbols: 12,
-        });
-        for (const result of results) {
-          const corners = result.position;
-          if (!corners) continue;
-          const key = `${Math.round(corners.topLeft.x)}:${Math.round(corners.topLeft.y)}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          symbols.push({
-            corners,
-            text: result.error ? null : result.text,
-            decoded: !result.error,
-            symbologyIdentifier: result.symbologyIdentifier ?? null,
-          });
-        }
-      }
-      return {
-        symbols,
-        frameWidth: frame.width,
-        frameHeight: frame.height,
-        videoWidth: video.width,
-        videoHeight: video.height,
-      };
-    },
-    [],
-  );
-
   const loop = useCallback(async () => {
     if (busyRef.current) {
       timerRef.current = window.setTimeout(() => void loop(), MIN_INTERVAL_MS);
@@ -298,24 +210,16 @@ export function useCameraScanner(
             : frame;
         previousFrameRef.current = frame;
 
-        // Непрерывный режим: собираем все символы кадра и отдаём их целиком.
-        // Обычный сканер так не работает: он читает один код и останавливается.
-        if (options?.continuous) {
-          const video = videoRef.current;
-          const report = await scanFrame(merged, {
-            width: video?.videoWidth || merged.width,
-            height: video?.videoHeight || merged.height,
-          });
-          options.onFrame?.(report);
-          timerRef.current = window.setTimeout(() => void loop(), CONTINUE_PAUSE_MS);
-          return;
-        }
-
         const found = await tryRead(merged);
         if (found) {
-          if (!('mode' in found)) onDetected?.(found);
+          if (!('mode' in found)) onDetected(found);
           publishHint(null);
-          stop();
+          if (!options?.continuous) {
+            stop();
+            return;
+          }
+          // Непрерывный режим: ждём, пока в кадре появится следующий код.
+          timerRef.current = window.setTimeout(() => void loop(), CONTINUE_PAUSE_MS);
           return;
         }
 
@@ -325,9 +229,13 @@ export function useCameraScanner(
           if (full) {
             const strong = await tryRead(full);
             if (strong) {
-              if (!('mode' in strong)) onDetected?.(strong);
+              if (!('mode' in strong)) onDetected(strong);
               publishHint(null);
-              stop();
+              if (!options?.continuous) {
+                stop();
+                return;
+              }
+              timerRef.current = window.setTimeout(() => void loop(), CONTINUE_PAUSE_MS);
               return;
             }
             for (const variant of enhanceVariants(full)) {
@@ -337,9 +245,13 @@ export function useCameraScanner(
               });
               const decoded = variantResults.find(isDecoded);
               if (decoded) {
-                onDetected?.(decoded);
+                onDetected(decoded);
                 publishHint(null);
-                stop();
+                if (!options?.continuous) {
+                  stop();
+                  return;
+                }
+                timerRef.current = window.setTimeout(() => void loop(), CONTINUE_PAUSE_MS);
                 return;
               }
             }
@@ -356,7 +268,7 @@ export function useCameraScanner(
     if (streamRef.current) {
       timerRef.current = window.setTimeout(() => void loop(), MIN_INTERVAL_MS);
     }
-  }, [grabFrame, onDetected, publishHint, scanFrame, stop, tryRead]);
+  }, [grabFrame, onDetected, publishHint, stop, tryRead]);
 
   const start = useCallback(async () => {
     if (!navigator.mediaDevices?.getUserMedia) {

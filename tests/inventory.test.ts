@@ -6,11 +6,9 @@ import { encodeHighLevel } from '../src/lib/dmEncode';
 import { GS, gs1ToBytes, parseGs1ElementString } from '../src/lib/gs1';
 import {
   buildInventorySymbol,
-  frameStatus,
   INVENTORY_SIZES,
   inventoryLabel,
   inventorySizeFor,
-  scaleQuad,
   type InventoryItem,
 } from '../src/lib/inventory';
 import {
@@ -136,36 +134,5 @@ describe('инвентаризация', () => {
     expect(firstPending(items, [], 0)).toBe(0);
     expect(firstPending(items, ['a'], 0)).toBe(1);
     expect(firstPending(items, ['a', 'b', 'c'], 0)).toBe(-1);
-  });
-});
-
-describe('рамки на кодах в кадре', () => {
-  it('различает состояния кода в кадре', () => {
-    const scanned = new Set(['a']);
-    const symbol = { decoded: true, text: 'a' };
-    // Код уже есть в списке.
-    expect(frameStatus(symbol, scanned, null, 0)).toBe('done');
-    // Прочитан, но в списке ещё нет.
-    expect(frameStatus({ decoded: true, text: 'b' }, scanned, null, 0)).toBe('new');
-    // Найден, но не прочитан.
-    expect(frameStatus({ decoded: false, text: null }, scanned, null, 0)).toBe('unread');
-    // Только что отсканирован.
-    expect(frameStatus(symbol, scanned, { text: 'a', at: 0 }, 1000)).toBe('fresh');
-    // Отметка «только что» протухает.
-    expect(frameStatus(symbol, scanned, { text: 'a', at: 0 }, 5000)).toBe('done');
-  });
-
-  it('переводит углы символа из кадра в видео', () => {
-    const quad = {
-      topLeft: { x: 0, y: 0 },
-      topRight: { x: 50, y: 0 },
-      bottomLeft: { x: 0, y: 50 },
-      bottomRight: { x: 50, y: 50 },
-    };
-    // Кадр читается вдвое меньше видео — координаты вырастают вдвое.
-    const scaled = scaleQuad(quad, 100, 200);
-    expect(scaled.topRight.x).toBe(100);
-    expect(scaled.bottomRight.y).toBe(100);
-    expect(scaled.topLeft.x).toBe(0);
   });
 });
