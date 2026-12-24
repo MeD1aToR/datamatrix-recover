@@ -100,6 +100,14 @@ export default function InventoryTab() {
   const [pulse, setPulse] = useState(false);
   /** Что видно в кадре: по этому рисуются рамки на кодах. */
   const [frame, setFrame] = useState<FrameReport | null>(null);
+  /**
+   * Ждёт подтверждения очистки.
+   *
+   * Раньше здесь был системный вопрос браузера — он останавливает весь
+   * javascript, и камера на этот момент замирала. Подтверждение теперь
+   * рисуется в интерфейсе: первое нажатие вооружает кнопку, второе — очищает.
+   */
+  const [clearArmed, setClearArmed] = useState(false);
 
   /** Последний прочитанный код и время — чтобы не плодить одинаковые позиции. */
   const lastScanRef = useRef<{ text: string; at: number } | null>(null);
@@ -214,10 +222,10 @@ export default function InventoryTab() {
   );
 
   const clearAll = useCallback(() => {
-    if (!window.confirm('Очистить список инвентаризации?')) return;
     setItems([]);
     setState(INITIAL_INVENTORY_STATE);
     clearInventory(storage);
+    setClearArmed(false);
   }, [storage]);
 
   // Указатель на кассе не должен выходить за границы списка: если позицию
@@ -347,6 +355,9 @@ export default function InventoryTab() {
             viewBox={`0 0 ${frame.videoWidth} ${frame.videoHeight}`}
             preserveAspectRatio="xMidYMid slice"
             data-frame-ms={frame.ms}
+            data-scans={frame.scans}
+            data-skipped={frame.skipped}
+            data-fast-ms={frame.fastMs}
           >
             {frames.map((item) => (
               <g key={item.key} className={`inv-frame ${item.status}`}>
@@ -390,8 +401,20 @@ export default function InventoryTab() {
         <button className="btn primary" onClick={() => dispatch({ type: 'toEmit' })} disabled={!items.length}>
           Касса
         </button>
-        <button className="btn" onClick={clearAll} disabled={!items.length} title="Очистить список">
-          ⌫
+        <button
+          className={`btn inv-clear${clearArmed ? ' armed' : ''}`}
+          onClick={() => {
+            if (clearArmed) {
+              clearAll();
+              return;
+            }
+            setClearArmed(true);
+            window.setTimeout(() => setClearArmed(false), 3000);
+          }}
+          disabled={!items.length}
+          title="Очистить список"
+        >
+          {clearArmed ? 'Убрать всё' : '⌫'}
         </button>
       </div>
 

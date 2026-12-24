@@ -92,6 +92,22 @@
   border-color: #facc15;
 }
 
+/* Очистка списка: второе нажатие подтверждает. */
+.inv-clear {
+  flex: none;
+  width: 46px;
+  padding: 0;
+}
+
+.inv-clear.armed {
+  flex: 1;
+  width: auto;
+  color: var(--danger);
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  font-size: 0.82rem;
+}
+
 .inv-list {
   list-style: none;
   margin: 0;
