@@ -53,7 +53,17 @@ export interface CameraScannerOptions {
    * этикетки — по ним код восстанавливается точно.
    */
   onNeedsHints?: (hint: string) => void;
+  /**
+   * Непрерывное сканирование: камера не останавливается после найденного кода.
+   *
+   * Нужно там, где коды идут подряд (инвентаризация). Повтор одного и того же
+   * кода в кадре отсекает вызывающий — он решает, что считать новой позицией.
+   */
+  continuous?: boolean;
 }
+
+/** Пауза после найденного кода в непрерывном режиме: даём кадру смениться. */
+const CONTINUE_PAUSE_MS = 800;
 
 /**
  * Сканирование камерой: кадр почти в полном разрешении, чтение несколькими
@@ -204,7 +214,12 @@ export function useCameraScanner(
         if (found) {
           if (!('mode' in found)) onDetected(found);
           publishHint(null);
-          stop();
+          if (!options?.continuous) {
+            stop();
+            return;
+          }
+          // Непрерывный режим: ждём, пока в кадре появится следующий код.
+          timerRef.current = window.setTimeout(() => void loop(), CONTINUE_PAUSE_MS);
           return;
         }
 
@@ -216,7 +231,11 @@ export function useCameraScanner(
             if (strong) {
               if (!('mode' in strong)) onDetected(strong);
               publishHint(null);
-              stop();
+              if (!options?.continuous) {
+                stop();
+                return;
+              }
+              timerRef.current = window.setTimeout(() => void loop(), CONTINUE_PAUSE_MS);
               return;
             }
             for (const variant of enhanceVariants(full)) {
@@ -228,7 +247,11 @@ export function useCameraScanner(
               if (decoded) {
                 onDetected(decoded);
                 publishHint(null);
-                stop();
+                if (!options?.continuous) {
+                  stop();
+                  return;
+                }
+                timerRef.current = window.setTimeout(() => void loop(), CONTINUE_PAUSE_MS);
                 return;
               }
             }

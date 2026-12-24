@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 
 import GeneratorTab from './components/GeneratorTab';
+import InventoryTab from './components/InventoryTab';
 import ManualCode from './components/ManualCode';
 import ParseView from './components/ParseView';
 import ScannerTab, { type ScannedCode } from './components/ScannerTab';
@@ -8,12 +9,13 @@ import { analyze } from './lib/analyze';
 import { reloadForUpdate, setupServiceWorker } from './platform/pwa';
 import { APP_VERSION } from './lib/version';
 
-type Tab = 'scan' | 'parse' | 'generate';
+type Tab = 'scan' | 'parse' | 'generate' | 'inventory';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'scan', label: 'Скан' },
   { id: 'parse', label: 'Разбор' },
   { id: 'generate', label: 'Генератор' },
+  { id: 'inventory', label: 'Инвент.' },
 ];
 
 export default function App() {
@@ -131,6 +133,7 @@ export default function App() {
             </div>
           ))}
         {tab === 'generate' && <GeneratorTab key={seed ?? 'empty'} initialContent={seed} />}
+        {tab === 'inventory' && <InventoryTab />}
       </main>
 
       <footer className="app-footer">
@@ -170,6 +173,10 @@ export default function App() {
               </div>
               <div>
                 <b>Генератор</b> — свой символ Data Matrix с выгрузкой в PNG, SVG, PDF или ZPL.
+              </div>
+              <div>
+                <b>Инвент.</b> — сканирование кодов подряд с сохранением в список, а потом вывод
+                символа на экран, чтобы отбить его на кассе.
               </div>
             </div>
             <p className="hint">

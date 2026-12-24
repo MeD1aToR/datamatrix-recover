@@ -1,0 +1,241 @@
+/* ---------------------------------------------------------------- инвентаризация */
+
+/* Склад: камера сверху, список позиций снизу — обе части видны сразу. */
+.inv-scan {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.inv-view {
+  position: relative;
+  background: #000;
+  border-radius: var(--radius);
+  overflow: hidden;
+  aspect-ratio: 4 / 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.inv-view video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* Счётчик позиций: лежит поверх видео, чтобы не сдвигать кадр. */
+.inv-badge {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 9px;
+  border-radius: 17px;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  font-size: 1.05rem;
+  font-weight: 650;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.inv-badge.pulse {
+  background: #16a34a;
+}
+
+.inv-controls {
+  display: flex;
+  gap: 8px;
+}
+
+.inv-controls .btn {
+  flex: 1;
+}
+
+.inv-controls .btn:disabled {
+  opacity: 0.45;
+}
+
+.inv-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.inv-item {
+  display: flex;
+  align-items: stretch;
+  border-bottom: 1px solid var(--border);
+}
+
+.inv-item:last-child {
+  border-bottom: 0;
+}
+
+.inv-item-main {
+  flex: 1;
+  min-width: 0;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  padding: 9px 4px 9px 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.inv-item-no {
+  width: 24px;
+  flex: none;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.inv-item-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.inv-item-gtin,
+.inv-item-sn {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.86rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.inv-item-sn {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.inv-item-count {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.inv-item-del {
+  flex: none;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 1rem;
+  padding: 0 12px;
+  cursor: pointer;
+}
+
+.inv-empty {
+  margin: 0;
+  text-align: center;
+  padding: 18px 8px;
+}
+
+/* Касса: белый во весь экран — терминалу так читать легче, а символ крупнее. */
+.inv-emit {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: #fff;
+  color: #111;
+  display: flex;
+  flex-direction: column;
+  padding: calc(10px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom));
+}
+
+.inv-emit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.inv-emit-count {
+  font-size: 0.95rem;
+  font-variant-numeric: tabular-nums;
+  color: #444;
+}
+
+.inv-icon {
+  appearance: none;
+  border: 1px solid #ddd;
+  background: #fff;
+  color: #111;
+  width: 38px;
+  height: 38px;
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: 1.05rem;
+  cursor: pointer;
+}
+
+.inv-emit-symbol {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 0;
+}
+
+.inv-svg {
+  width: min(94vw, 94vh);
+  height: min(94vw, 94vh);
+}
+
+.inv-svg svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.inv-emit-info {
+  text-align: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+  color: #333;
+  line-height: 1.35;
+  word-break: break-all;
+}
+
+.inv-emit-gtin {
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+
+.inv-emit-actions {
+  display: flex;
+  gap: 10px;
+  padding-top: 10px;
+}
+
+.inv-emit-actions .btn {
+  min-height: 52px;
+}
+
+.inv-next {
+  flex: 1;
+  font-size: 1.05rem;
+}
