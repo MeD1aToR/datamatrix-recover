@@ -32,6 +32,31 @@ import type { ReadResult } from 'zxing-wasm/reader';
  */
 const SAME_CODE_MS = 6000;
 
+/**
+ * Иконка фонарика.
+ *
+ * Рисуется символами, а не картинкой: иконка должна оставаться резкой на любом
+ * экране и не тянуть за собой файл в сборку.
+ */
+function TorchIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="22"
+      height="22"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3.5 8.5h6v7h-6z" />
+      <path d="M9.5 8.5l8-4.5v15.5l-8-4.5" />
+    </svg>
+  );
+}
+
 /** Позиция в списке: номер, GTIN, серийный номер, количество. */
 function ItemRow({
   item,
@@ -242,6 +267,16 @@ export default function InventoryTab() {
           onClick={() => (scanner.state === 'running' ? scanner.stop() : void scanner.start())}
         >
           {scanner.state === 'running' ? '❚❚' : '▶'}
+        </button>
+        <button
+          className="btn inv-torch"
+          onClick={() => scanner.toggleTorch()}
+          disabled={!scanner.torchAvailable}
+          aria-pressed={scanner.torchOn}
+          title="Фонарик"
+          aria-label="Фонарик"
+        >
+          <TorchIcon />
         </button>
         <button className="btn primary" onClick={() => dispatch({ type: 'toEmit' })} disabled={!items.length}>
           Касса
