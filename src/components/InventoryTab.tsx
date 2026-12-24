@@ -137,9 +137,24 @@ export default function InventoryTab() {
     [items],
   );
 
-  const removeItem = useCallback((id: string) => {
-    setItems((prev) => prev.filter((item) => item.id !== id));
-  }, []);
+  const removeItem = useCallback(
+    (id: string) => {
+      const at = items.findIndex((item) => item.id === id);
+      if (at < 0) return;
+      setItems((prev) => prev.filter((item) => item.id !== id));
+      // Позиция ушла из списка — указатель на кассе сдвигается, чтобы не
+      // оказаться за границей.
+      setState((current) => {
+        if (current.stage !== 'emit') return current;
+        const index =
+          current.index > at
+            ? current.index - 1
+            : Math.min(current.index, Math.max(0, items.length - 2));
+        return { ...current, index };
+      });
+    },
+    [items],
+  );
 
   const clearAll = useCallback(() => {
     if (!window.confirm('Очистить список инвентаризации?')) return;
@@ -148,7 +163,10 @@ export default function InventoryTab() {
     clearInventory(storage);
   }, [storage]);
 
-  const current = items[state.index];
+  // Указатель на кассе не должен выходить за границы списка: если позицию
+  // убрали, показываем последнюю, а не пустоту.
+  const index = Math.min(state.index, Math.max(0, items.length - 1));
+  const current = items[index];
   const symbol = useMemo(
     () => (current ? buildInventorySymbol(current.text, current.gs1) : null),
     [current],
@@ -166,7 +184,7 @@ export default function InventoryTab() {
       <div className="inv-emit">
         <div className="inv-emit-bar">
           <span className="inv-emit-count">
-            {state.index + 1} / {items.length}
+            {index + 1} / {items.length}
           </span>
           <button
             className="inv-icon"

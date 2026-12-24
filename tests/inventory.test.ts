@@ -106,9 +106,27 @@ describe('инвентаризация', () => {
     state = nextInventoryState(state, { type: 'next' }, items);
     expect(state.index).toBe(2);
 
-    // Отбитых больше нет — остаётся на последней.
+    // Отбитых больше нет — остаёмся на последней позиции, за границы не уходим.
     state = nextInventoryState(state, { type: 'next' }, items);
-    expect(state.index).toBe(3);
+    expect(state.index).toBe(2);
+    expect(items[state.index]).toBeDefined();
+  });
+
+  it('указатель на кассе никогда не выходит за границы списка', () => {
+    const items = [item('a', '1'), item('b', '2')];
+    let state = nextInventoryState(INITIAL_INVENTORY_STATE, { type: 'toEmit' }, items);
+    for (let i = 0; i < 10; i += 1) {
+      state = nextInventoryState(state, { type: 'next' }, items);
+      expect(state.index).toBeGreaterThanOrEqual(0);
+      expect(state.index).toBeLessThan(items.length);
+      expect(items[state.index]).toBeDefined();
+    }
+    // Назад — тоже в границах.
+    for (let i = 0; i < 10; i += 1) {
+      state = nextInventoryState(state, { type: 'prev' }, items);
+      expect(state.index).toBeGreaterThanOrEqual(0);
+      expect(state.index).toBeLessThan(items.length);
+    }
   });
 
   it('находит первую неотбитую позицию', () => {

@@ -63,8 +63,11 @@ export function nextInventoryState(
         ? state.emitted
         : [...state.emitted, items[state.index]?.id].filter(Boolean);
       const from = state.index + 1;
-      const index = firstPending(items, emitted, from);
-      return { ...state, emitted, index: index < 0 ? from : index };
+      const found = firstPending(items, emitted, from);
+      // Неотбитых позиций больше нет — остаёмся на текущей. За границы списка
+      // не выходим: иначе на экране не будет ни кода, ни счётчика.
+      const index = found >= 0 ? found : Math.min(state.index, Math.max(0, items.length - 1));
+      return { ...state, emitted, index };
     }
 
     case 'prev': {
