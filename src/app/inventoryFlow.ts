@@ -8,8 +8,8 @@
 
 import type { InventoryItem } from '../lib/inventory';
 
-/** Где человек: у упаковки или на кассе. */
-export type InventoryStage = 'scan' | 'emit';
+/** Где человек: у упаковки, на кассе или на финальном экране. */
+export type InventoryStage = 'scan' | 'emit' | 'done';
 
 export interface InventoryState {
   /** Где человек сейчас. */
@@ -55,7 +55,9 @@ export function nextInventoryState(
 
     case 'toEmit': {
       const index = firstPending(items, state.emitted, 0);
-      return { ...state, stage: 'emit', index: index < 0 ? 0 : index };
+      // Отбивать нечего — показываем финальный экран с галочкой.
+      if (index < 0) return { ...state, stage: 'done' };
+      return { ...state, stage: 'emit', index };
     }
 
     case 'next': {
@@ -64,15 +66,14 @@ export function nextInventoryState(
         : [...state.emitted, items[state.index]?.id].filter(Boolean);
       const from = state.index + 1;
       const found = firstPending(items, emitted, from);
-      // Неотбитых позиций больше нет — остаёмся на текущей. За границы списка
-      // не выходим: иначе на экране не будет ни кода, ни счётчика.
-      const index = found >= 0 ? found : Math.min(state.index, Math.max(0, items.length - 1));
-      return { ...state, emitted, index };
+      // Отбиты все позиции — показываем финальный экран с галочкой.
+      if (found < 0) return { ...state, emitted, stage: 'done' };
+      return { ...state, emitted, stage: 'emit', index: found };
     }
 
     case 'prev': {
       const index = Math.max(0, state.index - 1);
-      return { ...state, index };
+      return { ...state, stage: 'emit', index };
     }
 
     default:

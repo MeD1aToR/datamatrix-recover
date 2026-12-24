@@ -3,7 +3,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   INITIAL_INVENTORY_STATE,
   nextInventoryState,
-  pendingCount,
   type InventoryState,
 } from '../app/inventoryFlow';
 import { useCameraScanner, type FrameReport } from '../hooks/useCameraScanner';
@@ -175,7 +174,7 @@ export default function InventoryTab() {
 
   // На кассе экран не должен гаснуть: телефон лежит рядом с терминалом.
   useEffect(() => {
-    if (state.stage !== 'emit') return;
+    if (state.stage === 'scan') return;
     let lock: ScreenWakeLock | null = null;
     let cancelled = false;
     void requestScreenWakeLock().then((got) => {
@@ -234,7 +233,6 @@ export default function InventoryTab() {
     [symbol],
   );
   const label = current ? inventoryLabel(current.text) : null;
-  const left = pendingCount(items, state.emitted);
 
   /**
    * Рамки на кодах в кадре.
@@ -306,7 +304,26 @@ export default function InventoryTab() {
             ‹
           </button>
           <button className="btn primary inv-next" onClick={() => dispatch({ type: 'next' })}>
-            {left > 0 ? 'Далее' : 'Готово'}
+            Далее
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // --------------------------------------------------------- всё отбито: галочка
+  if (state.stage === 'done') {
+    return (
+      <div className="inv-emit inv-done">
+        <div className="inv-done-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24">
+            <path d="M4 12.6l5.3 5.4L20 6.8" />
+          </svg>
+        </div>
+        <div className="inv-done-count">{items.length} отбито</div>
+        <div className="inv-emit-actions">
+          <button className="btn primary inv-next" onClick={() => dispatch({ type: 'toScan' })}>
+            К списку
           </button>
         </div>
       </div>

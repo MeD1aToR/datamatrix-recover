@@ -327,3 +327,30 @@
   flex: 1;
   font-size: 1.05rem;
 }
+
+/* Финальный экран: всё отбито. */
+.inv-done {
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+}
+
+.inv-done-mark svg {
+  width: 132px;
+  height: 132px;
+  fill: none;
+  stroke: #16a34a;
+  stroke-width: 2.1;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.inv-done-count {
+  font-size: 1.15rem;
+  color: #333;
+}
+
+.inv-done .inv-emit-actions {
+  width: 100%;
+  max-width: 420px;
+}
