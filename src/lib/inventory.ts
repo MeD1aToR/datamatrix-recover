@@ -152,3 +152,63 @@ export function inventoryLabel(text: string): InventoryLabel {
 export function inventoryText(text: string): string {
   return text.replace(/[\u001D]/g, ' ');
 }
+
+// --------------------------------------------------------------- рамки в кадре
+
+/** Четыре угла символа: как их отдаёт распознаватель. */
+export interface SymbolQuad {
+  topLeft: { x: number; y: number };
+  topRight: { x: number; y: number };
+  bottomLeft: { x: number; y: number };
+  bottomRight: { x: number; y: number };
+}
+
+/**
+ * Состояние кода, видимого в кадре.
+ *
+ * - `fresh` — только что отсканирован;
+ * - `done` — такой код уже есть в списке;
+ * - `new` — прочитан, но в список ещё не попал;
+ * - `unread` — найден, но не прочитан (смазан, не тот ракурс).
+ */
+export type FrameStatus = 'fresh' | 'done' | 'new' | 'unread';
+
+/** Сколько живёт отметка «только что отсканирован». */
+export const FRESH_FRAME_MS = 2000;
+
+/**
+ * Состояние кода в кадре — по нему рисуется рамка.
+ *
+ * `scanned` — коды, которые уже есть в списке; `lastAdded` — что добавили
+ * последним и когда.
+ */
+export function frameStatus(
+  symbol: { decoded: boolean; text: string | null },
+  scanned: ReadonlySet<string>,
+  lastAdded: { text: string; at: number } | null,
+  now: number,
+): FrameStatus {
+  if (!symbol.decoded || !symbol.text) return 'unread';
+  if (lastAdded && lastAdded.text === symbol.text && now - lastAdded.at < FRESH_FRAME_MS) {
+    return 'fresh';
+  }
+  if (scanned.has(symbol.text)) return 'done';
+  return 'new';
+}
+
+/**
+ * Углы символа в координатах видео.
+ *
+ * Кадр читается уменьшенным (до 960 пикселей по большей стороне), а рамка
+ * рисуется поверх видео — поэтому координаты переводятся масштабом кадра.
+ */
+export function scaleQuad(quad: SymbolQuad, frameWidth: number, videoWidth: number): SymbolQuad {
+  const scale = frameWidth > 0 ? videoWidth / frameWidth : 1;
+  const point = (p: { x: number; y: number }) => ({ x: p.x * scale, y: p.y * scale });
+  return {
+    topLeft: point(quad.topLeft),
+    topRight: point(quad.topRight),
+    bottomLeft: point(quad.bottomLeft),
+    bottomRight: point(quad.bottomRight),
+  };
+}

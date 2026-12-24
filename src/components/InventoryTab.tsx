@@ -6,8 +6,14 @@ import {
   pendingCount,
   type InventoryState,
 } from '../app/inventoryFlow';
-import { useCameraScanner } from '../hooks/useCameraScanner';
-import { buildInventorySymbol, inventoryLabel, type InventoryItem } from '../lib/inventory';
+import { useCameraScanner, type FrameReport } from '../hooks/useCameraScanner';
+import {
+  frameStatus,
+  buildInventorySymbol,
+  inventoryLabel,
+  scaleQuad,
+  type InventoryItem,
+} from '../lib/inventory';
 import { matrixToSvg } from '../lib/render';
 import {
   buzz,
@@ -21,7 +27,6 @@ import {
   readInventory,
   writeInventory,
 } from '../platform/inventoryStore';
-import type { ReadResult } from 'zxing-wasm/reader';
 
 /**
  * Окно, в котором повтор того же кода считается тем же объектом.
@@ -93,6 +98,8 @@ export default function InventoryTab() {
   const [state, setState] = useState<InventoryState>(INITIAL_INVENTORY_STATE);
   /** Мигание при удачном сканировании: код засчитан, можно и не смотреть. */
   const [pulse, setPulse] = useState(false);
+  /** Что видно в кадре: по этому рисуются рамки на кодах. */
+  const [frame, setFrame] = useState<FrameReport | null>(null);
 
   /** Последний прочитанный код и время — чтобы не плодить одинаковые позиции. */
   const lastScanRef = useRef<{ text: string; at: number } | null>(null);
@@ -102,30 +109,54 @@ export default function InventoryTab() {
     writeInventory(storage, items);
   }, [items, storage]);
 
-  const onDetected = useCallback((result: ReadResult) => {
-    const text = result.text;
-    if (!text) return;
-    const now = Date.now();
-    const last = lastScanRef.current;
-    if (last && last.text === text && now - last.at < SAME_CODE_MS) return;
-    lastScanRef.current = { text, at: now };
+  /**
+   * Что видно в кадре: и прочитанные коды, и те, что не прочитались.
+   *
+   * Отсюда же берутся рамки на экране: по углам символа рисуется его контур.
+   */
+  const onFrame = useCallback((report: FrameReport) => {
+    setFrame(report);
 
-    const gs1 = result.symbologyIdentifier === ']d2';
-    setItems((prev) => {
-      const found = prev.find((item) => item.text === text);
-      if (found) {
-        return prev.map((item) =>
-          item.id === found.id ? { ...item, count: item.count + 1 } : item,
-        );
-      }
-      return [...prev, { id: `${now}-${prev.length}`, text, gs1, count: 1, addedAt: now }];
+    const now = Date.now();
+    const decoded = report.symbols.filter((symbol) => symbol.decoded && symbol.text);
+    // Тот же код, что и секунду назад, новой позицией не считается.
+    const fresh = decoded.filter((symbol) => {
+      const last = lastScanRef.current;
+      return !(last && last.text === symbol.text && now - last.at < SAME_CODE_MS);
     });
+    if (!fresh.length) return;
+    for (const symbol of fresh) lastScanRef.current = { text: symbol.text as string, at: now };
     buzz(30);
     setPulse(true);
     window.setTimeout(() => setPulse(false), 200);
+
+    setItems((prev) => {
+      let next = prev;
+      for (const symbol of fresh) {
+        const text = symbol.text as string;
+        const found = next.find((item) => item.text === text);
+        if (found) {
+          next = next.map((item) =>
+            item.id === found.id ? { ...item, count: item.count + 1 } : item,
+          );
+        } else {
+          next = [
+            ...next,
+            {
+              id: `${now}-${next.length}`,
+              text,
+              gs1: symbol.symbologyIdentifier === ']d2',
+              count: 1,
+              addedAt: now,
+            },
+          ];
+        }
+      }
+      return next;
+    });
   }, []);
 
-  const scanner = useCameraScanner(onDetected, undefined, { continuous: true });
+  const scanner = useCameraScanner(undefined, undefined, { continuous: true, onFrame });
 
   // Старт и стоп камеры привязаны к экрану, а не к рендеру: иначе камера
   // перезапускалась бы на каждое изменение списка.
@@ -203,6 +234,40 @@ export default function InventoryTab() {
   const label = current ? inventoryLabel(current.text) : null;
   const left = pendingCount(items, state.emitted);
 
+  /**
+   * Рамки на кодах в кадре.
+   *
+   * Углы символа переводятся из системы кадра в систему видео, а дальше
+   * оверлей рисуется теми же правилами, что и видео, — рамка совпадает с кодом.
+   */
+  const frames = useMemo(() => {
+    if (!frame || !frame.videoWidth || !frame.frameWidth) return [];
+    const scanned = new Set(items.map((item) => item.text));
+    const now = Date.now();
+    return frame.symbols.map((symbol, index) => {
+      const quad = scaleQuad(symbol.corners, frame.frameWidth, frame.videoWidth);
+      const points = [quad.topLeft, quad.topRight, quad.bottomRight, quad.bottomLeft]
+        .map((point) => `${point.x.toFixed(1)},${point.y.toFixed(1)}`)
+        .join(' ');
+      const cx =
+        (quad.topLeft.x + quad.topRight.x + quad.bottomLeft.x + quad.bottomRight.x) / 4;
+      const cy =
+        (quad.topLeft.y + quad.topRight.y + quad.bottomLeft.y + quad.bottomRight.y) / 4;
+      const side = Math.max(
+        Math.abs(quad.bottomRight.x - quad.topLeft.x),
+        Math.abs(quad.bottomRight.y - quad.topLeft.y),
+      );
+      return {
+        key: `${index}`,
+        points,
+        status: frameStatus(symbol, scanned, lastScanRef.current, now),
+        cx,
+        cy,
+        size: side,
+      };
+    });
+  }, [frame, items]);
+
   // ------------------------------------------------------------------- касса
   if (state.stage === 'emit') {
     return (
@@ -257,6 +322,30 @@ export default function InventoryTab() {
           </div>
         )}
         <div className={`inv-badge${pulse ? ' pulse' : ''}`}>{items.length}</div>
+        {scanner.state === 'running' && frame && (
+          <svg
+            className="inv-overlay"
+            viewBox={`0 0 ${frame.videoWidth} ${frame.videoHeight}`}
+            preserveAspectRatio="xMidYMid slice"
+          >
+            {frames.map((item) => (
+              <g key={item.key} className={`inv-frame ${item.status}`}>
+                <polygon points={item.points} />
+                {item.status === 'done' && (
+                  <text
+                    x={item.cx}
+                    y={item.cy}
+                    fontSize={Math.max(18, item.size * 0.5)}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                  >
+                    ✓
+                  </text>
+                )}
+              </g>
+            ))}
+          </svg>
+        )}
       </div>
 
       {scanner.error && <div className="notice danger">{scanner.error}</div>}
