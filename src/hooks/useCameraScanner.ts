@@ -69,6 +69,8 @@ export interface FrameReport {
   videoWidth: number;
   /** Высота видео. */
   videoHeight: number;
+  /** Сколько миллисекунд занял проход — для замера скорости. */
+  ms: number;
 }
 
 export interface CameraScannerOptions {
@@ -100,8 +102,22 @@ export interface CameraScannerOptions {
   onFrame?: (report: FrameReport) => void;
 }
 
-/** Пауза после найденного кода в непрерывном режиме: даём кадру смениться. */
-const CONTINUE_PAUSE_MS = 800;
+/** Пауза между кадрами в непрерывном режиме: даём кадру смениться. */
+const CONTINUE_PAUSE_MS = 250;
+
+/**
+ * Сторона кадра для сбора всех символов (рамки).
+ *
+ * Меньше, чем у обычного сканирования: поиск нескольких символов в кадре —
+ * самая тяжёлая операция, и чем меньше кадр, тем она дешевле.
+ */
+const CONTINUE_SIDE = 640;
+
+/** Как часто собираются рамки: раз в столько кадров. */
+const FRAME_EVERY = 4;
+
+/** Сторона кадра для быстрого поиска в непрерывном режиме. */
+const CONTINUE_FAST_SIDE = 720;
 
 /**
  * Сканирование камерой: кадр почти в полном разрешении, чтение несколькими
@@ -225,40 +241,42 @@ export function useCameraScanner(
    * Читает кадр и собирает все найденные символы: и прочитанные, и те, что
    * не прочитались (смазан, не тот ракурс).
    *
+   * Этот проход — самый дорогой: поиск нескольких символов в кадре тяжелее
+   * поиска одного. Поэтому он идёт раз в несколько кадров, на уменьшенном
+   * кадре и одним бинаризатором: рамки нужны не настолько точными, насколько
+   * быстрым должен быть поиск кода.
+   *
    * Один и тот же символ находится несколькими бинаризаторами — такие повторы
    * отсекаются по положению левого верхнего угла.
    */
   const scanFrame = useCallback(
     async (frame: ImageData, video: { width: number; height: number }): Promise<FrameReport> => {
+      const started = performance.now();
       const symbols: FrameSymbol[] = [];
       const seen = new Set<string>();
-      // Три бинаризатора: каждый находит свой набор символов, но каждый же
-      // и тормозит — на складе скорость важнее.
-      const attempts = [
-        { binarizer: 'LocalAverage' as const },
-        { binarizer: 'GlobalHistogram' as const },
-        { binarizer: 'FixedThreshold' as const },
-      ];
-      for (const attempt of attempts) {
-        const results = await readDataMatrix(frame, {
-          ...attempt,
-          returnErrors: true,
-          // По умолчанию zxing отдаёт один символ; в кадре их бывает больше.
-          maxNumberOfSymbols: 12,
+      const results = await readDataMatrix(frame, {
+        binarizer: 'LocalAverage',
+        returnErrors: true,
+        // По умолчанию zxing отдаёт один символ; в кадре их бывает больше.
+        maxNumberOfSymbols: 8,
+        // Усиленный поиск и повороты здесь не нужны: они в разы удорожают
+        // проход, а пропущенный код всё равно найдёт быстрый проход ниже.
+        tryHarder: false,
+        tryRotate: false,
+        tryInvert: true,
+      });
+      for (const result of results) {
+        const corners = result.position;
+        if (!corners) continue;
+        const key = `${Math.round(corners.topLeft.x)}:${Math.round(corners.topLeft.y)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        symbols.push({
+          corners,
+          text: result.error ? null : result.text,
+          decoded: !result.error,
+          symbologyIdentifier: result.symbologyIdentifier ?? null,
         });
-        for (const result of results) {
-          const corners = result.position;
-          if (!corners) continue;
-          const key = `${Math.round(corners.topLeft.x)}:${Math.round(corners.topLeft.y)}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          symbols.push({
-            corners,
-            text: result.error ? null : result.text,
-            decoded: !result.error,
-            symbologyIdentifier: result.symbologyIdentifier ?? null,
-          });
-        }
       }
       return {
         symbols,
@@ -266,10 +284,33 @@ export function useCameraScanner(
         frameHeight: frame.height,
         videoWidth: video.width,
         videoHeight: video.height,
+        /** Сколько миллисекунд занял проход — для замера скорости. */
+        ms: Math.round(performance.now() - started),
       };
     },
     [],
   );
+
+  /**
+   * Быстрое чтение кадра.
+   *
+   * В непрерывном режиме важна скорость: код в кадре один-два, и хватает двух
+   * попыток. Первая — надёжная (усиленный поиск, находит код при любом
+   * ракурсе), вторая — быстрая запасная: если свет неудачный, глобальный
+   * порог находит код дешевле, чем повторный усиленный поиск.
+   */
+  const tryReadFast = useCallback(async (frame: ImageData): Promise<ReadResult | null> => {
+    const attempts = [
+      { binarizer: 'LocalAverage' as const },
+      { binarizer: 'GlobalHistogram' as const, tryHarder: false, tryRotate: false },
+    ];
+    for (const attempt of attempts) {
+      const results = await readDataMatrix(frame, { ...attempt, returnErrors: true });
+      const decoded = results.find(isDecoded);
+      if (decoded) return decoded;
+    }
+    return null;
+  }, []);
 
   const loop = useCallback(async () => {
     if (busyRef.current) {
@@ -287,7 +328,9 @@ export function useCameraScanner(
 
     try {
       frameCounterRef.current += 1;
-      const frame = grabFrame(FAST_SIDE);
+      // В непрерывном режиме кадр меньше: код в кадре крупный, а читать его
+      // нужно часто.
+      const frame = grabFrame(options?.continuous ? CONTINUE_FAST_SIDE : FAST_SIDE);
 
       if (frame) {
         // Усреднение с предыдущим кадром убирает зерно и дрожание.
@@ -298,15 +341,30 @@ export function useCameraScanner(
             : frame;
         previousFrameRef.current = frame;
 
-        // Непрерывный режим: собираем все символы кадра и отдаём их целиком.
-        // Обычный сканер так не работает: он читает один код и останавливается.
+        // Непрерывный режим: код ищется быстро, как в обычном сканере, а рамки
+        // для всех кодов кадра собираются отдельным лёгким проходом — раз в
+        // несколько кадров, чтобы поиск не тормозил.
         if (options?.continuous) {
-          const video = videoRef.current;
-          const report = await scanFrame(merged, {
-            width: video?.videoWidth || merged.width,
-            height: video?.videoHeight || merged.height,
-          });
-          options.onFrame?.(report);
+          const found = await tryReadFast(merged);
+          if (found) {
+            onDetected?.(found);
+            publishHint(null);
+          }
+
+          // Рамки: все коды кадра разом. Раз в несколько кадров — иначе
+          // поиск нескольких символов съедает скорость.
+          if (frameCounterRef.current % FRAME_EVERY === 0) {
+            const small = grabFrame(CONTINUE_SIDE);
+            if (small) {
+              const video = videoRef.current;
+              const report = await scanFrame(small, {
+                width: video?.videoWidth || small.width,
+                height: video?.videoHeight || small.height,
+              });
+              options.onFrame?.(report);
+            }
+          }
+
           timerRef.current = window.setTimeout(() => void loop(), CONTINUE_PAUSE_MS);
           return;
         }

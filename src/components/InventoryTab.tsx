@@ -27,6 +27,7 @@ import {
   readInventory,
   writeInventory,
 } from '../platform/inventoryStore';
+import type { ReadResult } from 'zxing-wasm/reader';
 
 /**
  * Окно, в котором повтор того же кода считается тем же объектом.
@@ -110,53 +111,54 @@ export default function InventoryTab() {
   }, [items, storage]);
 
   /**
-   * Что видно в кадре: и прочитанные коды, и те, что не прочитались.
+   * Код прочитан: добавляем позицию в список.
    *
-   * Отсюда же берутся рамки на экране: по углам символа рисуется его контур.
+   * Это быстрый путь: он срабатывает на первом же прочитанном коде, поэтому
+   * список пополняется без задержки.
    */
-  const onFrame = useCallback((report: FrameReport) => {
-    setFrame(report);
-
+  const onDetected = useCallback((result: ReadResult) => {
+    const text = result.text;
+    if (!text) return;
     const now = Date.now();
-    const decoded = report.symbols.filter((symbol) => symbol.decoded && symbol.text);
+    const last = lastScanRef.current;
     // Тот же код, что и секунду назад, новой позицией не считается.
-    const fresh = decoded.filter((symbol) => {
-      const last = lastScanRef.current;
-      return !(last && last.text === symbol.text && now - last.at < SAME_CODE_MS);
-    });
-    if (!fresh.length) return;
-    for (const symbol of fresh) lastScanRef.current = { text: symbol.text as string, at: now };
+    if (last && last.text === text && now - last.at < SAME_CODE_MS) return;
+    lastScanRef.current = { text, at: now };
     buzz(30);
     setPulse(true);
     window.setTimeout(() => setPulse(false), 200);
 
     setItems((prev) => {
-      let next = prev;
-      for (const symbol of fresh) {
-        const text = symbol.text as string;
-        const found = next.find((item) => item.text === text);
-        if (found) {
-          next = next.map((item) =>
-            item.id === found.id ? { ...item, count: item.count + 1 } : item,
-          );
-        } else {
-          next = [
-            ...next,
-            {
-              id: `${now}-${next.length}`,
-              text,
-              gs1: symbol.symbologyIdentifier === ']d2',
-              count: 1,
-              addedAt: now,
-            },
-          ];
-        }
+      const found = prev.find((item) => item.text === text);
+      if (found) {
+        return prev.map((item) =>
+          item.id === found.id ? { ...item, count: item.count + 1 } : item,
+        );
       }
-      return next;
+      return [
+        ...prev,
+        {
+          id: `${now}-${prev.length}`,
+          text,
+          gs1: result.symbologyIdentifier === ']d2',
+          count: 1,
+          addedAt: now,
+        },
+      ];
     });
   }, []);
 
-  const scanner = useCameraScanner(undefined, undefined, { continuous: true, onFrame });
+  /**
+   * Что видно в кадре: рамки на коды.
+   *
+   * Отчёт приходит отдельным лёгким проходом — он нужен только для картинки,
+   * поэтому коды в список добавляются быстрым путём выше.
+   */
+  const onFrame = useCallback((report: FrameReport) => {
+    setFrame(report);
+  }, []);
+
+  const scanner = useCameraScanner(onDetected, undefined, { continuous: true, onFrame });
 
   // Старт и стоп камеры привязаны к экрану, а не к рендеру: иначе камера
   // перезапускалась бы на каждое изменение списка.
@@ -327,6 +329,7 @@ export default function InventoryTab() {
             className="inv-overlay"
             viewBox={`0 0 ${frame.videoWidth} ${frame.videoHeight}`}
             preserveAspectRatio="xMidYMid slice"
+            data-frame-ms={frame.ms}
           >
             {frames.map((item) => (
               <g key={item.key} className={`inv-frame ${item.status}`}>
